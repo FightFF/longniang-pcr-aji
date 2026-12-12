@@ -19,7 +19,7 @@ from zipimport import zipimporter
 
 import numpy as np
 
-from . import journey_mark
+from . import alpha_combat, journey_mark
 from .advisor import ReviewQueue
 from .mzq_inputs import MZQInputError, _read, player_observations_missing
 from .paths import PROJECT_ROOT
@@ -178,16 +178,63 @@ class CombinedPolicy:
         with ZipFile(self.path) as archive:
             return module.L1L2Policy(ArchivePath(archive))
 
-    @staticmethod
-    def _inputs(state):
+    def _inputs(self, state):
         if reason := state.get("l1_unavailable"):
             raise Unavailable(reason)
-        return dict(state, **state.get("l1_state", {}))
+        result = dict(state, **state.get("l1_state", {}))
+        # 未扫描其他成长字段时，只覆盖参考账号中的阿尔法，不能把整份练度当作实测。
+        if "reference_alpha_ids" in result:
+            reference = json.loads(self._l1.growth.anchors["account"])
+            reference["LabyrinthEnhancedNodeIds"] = result.pop("reference_alpha_ids")
+            result.update(growth="account", account_growth=reference)
+        return result
+
+    def _nominate_pair(self, inputs):
+        """在同一个完整开战快照上比较互斥的两队，余血由 MZQ 复核。"""
+        model = self._l1
+        roster = {str(uid) for uid, _ in inputs["roster"]}
+        if len(roster) < 10:
+            raise Unavailable("无法从名单排出两支五人队")
+        pool = model.pool(inputs)
+        teams = {}
+
+        def add(team):
+            key = frozenset(str(uid) for uid, _ in team)
+            if len(team) == len(key) == 5 and key <= roster:
+                teams.setdefault(key, team)
+
+        for team in pool["teams"]:
+            add(team)
+        # 单队高分候选常共用核心角色。为不同首队补充互斥候选，再放回全池统一打分。
+        order = sorted(range(len(pool["teams"])), key=lambda i: -pool["score"][i])
+        for i in list(dict.fromkeys([*pool["picks"], *order]))[:3]:
+            remaining = roster.difference(str(uid) for uid, _ in pool["teams"][i])
+            if len(remaining) == 5:
+                add([row for row in inputs["roster"] if str(row[0]) in remaining])
+            else:
+                for proposal in model.propose(inputs, eligible=remaining)[:3]:
+                    add(proposal["team"])
+        if len(teams) < 2:
+            raise Unavailable("缺少合法双队候选")
+        slate = list(teams.values())
+        scores = model.pool(inputs, teams=slate)["score"]
+        members = list(teams)
+        order = sorted(range(len(slate)), key=lambda i: -scores[i])
+        pairs = [(float(scores[i]) + float(scores[j]), i, j)
+                 for pos, i in enumerate(order) for j in order[pos + 1:]
+                 if members[i].isdisjoint(members[j])]
+        if not pairs:
+            raise Unavailable("L1/L2 未找到互不重复的两队")
+        pairs.sort(key=lambda row: -row[0])
+        ranked = [[slate[i], slate[j]] for _, i, j in pairs[:3]]
+        return dict(teams=ranked[0], relay_reserves=ranked[1:], candidates=len(pairs))
 
     def _nominate(self, state, *, relay_count=0):
         inputs = self._inputs(state)
         model = self._l1
-        if relay_count == 3 and "road_quests" not in inputs:
+        if relay_count == 2:
+            answer = self._nominate_pair(inputs)
+        elif relay_count == 3 and "road_quests" not in inputs:
             answer = model.relay(inputs)
         elif relay_count:
             teams = []
@@ -204,13 +251,55 @@ class CombinedPolicy:
             answer = model.pick(inputs)
         return dict(answer, source="l1l2", simulations=0)
 
+    def _relay_retry(self, state, count, tried):
+        """重打只用模型评分。原候选用尽时，比较跨队换人和替补换人。"""
+        answer = self._nominate(state, relay_count=count)
+
+        def signature(rows):
+            return tuple(frozenset(str(uid) for uid, _ in row) for row in rows)
+
+        candidates = [answer["teams"], *answer.get("relay_reserves", ())]
+        fresh = [teams for teams in candidates if signature(teams) not in tried]
+        if fresh:
+            return dict(answer, teams=fresh[0], relay_reserves=fresh[1:])
+
+        inputs = self._inputs(state)
+        base = answer["teams"]
+        active = [actor for row in base for actor in row]
+        used = {str(uid) for uid, _ in active}
+        bench = [row for row in inputs["roster"] if str(row[0]) not in used]
+        units = active + bench
+        teams, plans = {}, {}
+        for i in range(len(active)):
+            for j in range((i // 5 + 1) * 5, len(units)):
+                swapped = units.copy()
+                swapped[i], swapped[j] = swapped[j], swapped[i]
+                rows = [swapped[k:k + 5] for k in range(0, len(active), 5)]
+                key = signature(rows)
+                if key in tried:
+                    continue
+                plans[key] = rows
+                teams.update(zip(key, rows))
+        if not plans:
+            raise Unavailable("L1/L2 接力重打没有未试方案")
+        scores = self._l1.pool(inputs, teams=list(teams.values()))["score"]
+        values = dict(zip(teams, scores, strict=True))
+        best = sorted(plans, key=lambda key: -sum(float(values[row]) for row in key))[:3]
+        return dict(teams=plans[best[0]], relay_reserves=[plans[k] for k in best[1:]],
+                    candidates=len(plans), source="l1l2", simulations=0)
+
     def _reward(self, state, stopped):
+        started = monotonic()
+
         def check():
             if stopped.is_set():
                 raise CancelledError()
 
         def value(inputs):
             check()
+            if inputs["decision"] in ("mark", "role_mark") and not getattr(self, "_mark_ready", False):
+                journey_mark.enable_reuse(self._l1, self.path)
+                self._mark_ready = True
             return journey_mark.reward(self._l1, inputs, check)
 
         inputs = self._inputs(state)
@@ -219,7 +308,13 @@ class CombinedPolicy:
                                                compare_baseline=inputs.get("compare_relic_baseline", False))
         else:
             pick, evidence = value(inputs)
-        if inputs.get("excluded_characters"):
+        if inputs["decision"] in ("mark", "role_mark"):
+            evidence = dict(evidence, mark_inference_ms=round((monotonic() - started) * 1000),
+                            mark_encounters=len(inputs.get("encounters", ())))
+        if "alpha_snapshot_id" in inputs:
+            evidence = dict(evidence, alpha_snapshot_id=inputs["alpha_snapshot_id"],
+                            partial_inputs=bool(inputs.get("partial_inputs")))
+        if inputs.get("excluded_characters") or inputs.get("excluded_options"):
             evidence = dict(evidence, excluded_characters=inputs["excluded_characters"],
                             excluded_options=inputs["excluded_options"])
         return pick, dict(evidence, source="l1l2", l1l2=pick, panels="account-reference-and-npc")
@@ -352,6 +447,11 @@ class CombinedPolicy:
         roster = [(str(uid), "npc" if name in borrowed else "account") for uid, name in sorted(ids.items())]
         state = dict(difficulty=5, growth="account", roster=roster, owned_count=owned_count,
                      relics=bag["LabyrinthRelicIds"], gold=bag["LabyrinthAlphaRupee"]) | encounter_state
+        if snap := mods.get("alpha_snapshot"):
+            state["alpha_snapshot_id"] = snap["snapshot_id"]
+            state["alpha_combat"] = alpha_combat.encode(snap)
+            if snap["status"] != "complete":
+                state["partial_inputs"] = True
         if roster_partial or "offline_relics" in mods:
             state["partial_inputs"] = True
         try:
@@ -411,6 +511,9 @@ class CombinedPolicy:
                 state["account_growth"] = growth
             else:
                 state["growth"] = anchor
+        snap = mods.get("alpha_snapshot", {})
+        if growth is None and snap.get("status") == "complete":
+            state["reference_alpha_ids"] = snap["active_ids"]
         state["panel_sources"] = dict(reference=estimated, unavailable=unmatched,
                                       growth="reference" if growth is None else "observed")
         return state
@@ -491,14 +594,19 @@ class CombinedPolicy:
             raise Unavailable("首领缺少足够的接力角色")
         return opening
 
-    def nominate_relay(self, opening, *, team_count=3):
+    def nominate_relay(self, opening, *, team_count=3, failed=()):
+        if failed:
+            ids = {name: str(uid) for uid, name in opening.names.items()}
+            tried = {tuple(frozenset(ids[name] for name in row) for row in rows) for rows in failed
+                     if all(name in ids for row in rows for name in row)}
+            if tried:
+                return self._worker.submit(self._relay_retry, opening.state, team_count, tried)
         return self._worker.submit(self._nominate, opening.state, relay_count=team_count)
 
-    def capture_reward(self, advisor, owns, mods, decision, options, baseline, base, preferred, bag, encounters):
+    def reward_labels(self, advisor, owns, names):
         if advisor is None:
             raise Unavailable("账号成长资料尚未载入")
         inputs = advisor.inputs
-        names = set(base) | {name for _, variants in options for roster in variants for name in roster}
         labels, excluded = {}, {}
         for name in sorted(names):
             try:
@@ -516,6 +624,12 @@ class CombinedPolicy:
                 labels[name] = (uid, label)
         if len({u for u, _ in labels.values()}) != len(labels):
             raise Unavailable("奖励候选包含同一角色的重复名称")
+        return labels, excluded
+
+    def capture_reward(self, advisor, owns, mods, decision, options, baseline, base, preferred, bag, encounters):
+        names = set(base) | {name for _, variants in options for roster in variants for name in roster}
+        labels, excluded = self.reward_labels(advisor, owns, names)
+        inputs = advisor.inputs
         base_ids = [labels[name][0] for name in base if name in labels]
         # A missing bench member can be omitted from every option consistently.
         # A missing recruit or draft member invalidates that particular variant.
@@ -547,11 +661,20 @@ class CombinedPolicy:
         if ((base and not base_ids) or not choices
                 or (decision in ("mark", "role_mark") and excluded_options)):
             return dict(state, l1_unavailable="局部排除后没有足够的已核对名单或奖励变体")
+        if snap := mods.get("alpha_snapshot"):
+            state["alpha_snapshot_id"] = snap["snapshot_id"]
+            state["alpha_combat"] = alpha_combat.encode(snap)
+            if snap["status"] != "complete":
+                state.update(partial_inputs=True, l1_state=dict(growth="account"))
+                return state
         try:
             source = _read(advisor.account_growth, "account_growth") if advisor.account_growth is not None else {}
             growth = inputs._account(source, mods)
             anchor = self.reference["growth"].get(fingerprint({k: growth[k] for k in GROWTH_FIELDS}))
         except (MZQInputError, KeyError) as exc:
+            if snap and snap["status"] == "complete":
+                return dict(state, partial_inputs=True, reference_alpha_ids=snap["active_ids"],
+                            growth_fallback=str(exc))
             return dict(state, l1_unavailable=str(exc))
         state["l1_state"] = dict(account_growth=growth) if anchor is None else dict(growth=anchor)
         return state

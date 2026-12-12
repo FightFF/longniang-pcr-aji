@@ -10,7 +10,8 @@ DEFAULTS: dict[str, Any] = {
     "stop_key": "F12",                 # 紧急停止键：F1～F12、PAUSE、END、HOME
     "keep_awake": True,                # 运行期间不让电脑自己睡眠（挂机用）
     "notify": True,                    # 跑完了、停下了，在 Windows 右下角弹一条通知、响一声
-    "update_check": True,              # 打开界面时自动去 GitHub 看一眼有没有新版本（只读版本标签，不下载；有新的只是提醒）。false = 不查
+    "update_check": True,
+    "auto_install": False,
     "detail_output": False,            # 窗口里（界面的“详细输出”）写多细：False = 只写干了什么；True = 连点在哪个坐标、按了多少毫秒都写（log.txt 里永远是全的）
     # 自动跑的时候你自己动手点了模拟器：工具先停手，等你停够 quiet 秒再重新看画面接着来。on = 要不要这样；
     # match = 模拟器窗口的程序名或标题里带的字（MuMu 不用改；换了模拟器再改）。只看“模拟器窗口在最前面、鼠标在它里面、鼠标键按着”这三件事
@@ -89,6 +90,8 @@ def _merge(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:
 
 # 「重置到初始状态」用这份模板写回 config/settings.json；缺项由 DEFAULTS 补齐。
 DEFAULT_FILE = """{
+  "update_check": true,
+  "auto_install": false,
   "stop_key": "F12",
   "drill": {"guild_mark": "guild_cile", "guild_name": "慈乐之音"},
   "walk": {"steps": 3, "pick": "auto", "team": "role", "defeat_retries": 2, "battle_timeout": 300, "survey": true, "max_restarts": 3, "unknown_event": "first",

@@ -671,6 +671,10 @@ def reward(flow, decision, options, *, fallback=None, pools=None, preferred=()):
     roster, encounters, bag, potential, has_shop = forecast
     base = tuple(roster)
     choices = []
+    excluded_draws = {}
+    if decision in ("mark", "role_mark"):
+        pool_names = {unit for key in options for unit in pools.get(key, ())} - roster.keys()
+        _, excluded_draws = flow.combined_policy.reward_labels(flow.advisor, flow.chars.owns, pool_names)
     if opening:
         choices = _opening_choices(flow, options, fallback)
         baseline = 0  # _opening_choices puts the legal native group first.
@@ -690,10 +694,12 @@ def reward(flow, decision, options, *, fallback=None, pools=None, preferred=()):
         baseline = None
         for i, name in enumerate(options):
             if decision == "recruit":
-                additions = [(name,)] if name not in roster else []
+                # Preserve screen indices when an unread card is skipped.
+                additions = [(name,)] if name and name not in roster and options.count(name) == 1 else []
             else:
                 draw_count = policy.ROLE_MARK_DRAWS if decision == "role_mark" else policy.MARK_DRAWS
-                additions = policy.mark_drafts(set(pools.get(name, ())) - roster.keys(), draw_count=draw_count)
+                eligible = set(pools.get(name, ())) - roster.keys() - excluded_draws.keys()
+                additions = policy.mark_drafts(eligible, draw_count=draw_count)
                 if not additions:
                     return None
             if additions:
@@ -720,6 +726,13 @@ def reward(flow, decision, options, *, fallback=None, pools=None, preferred=()):
         return None
     state = flow.combined_policy.capture_reward(flow.advisor, flow.chars.owns, flow._mods(base, roster=base),
                                                decision, choices, baseline, base, preferred, bag, battles)
+    if decision == "recruit":
+        omitted = set(range(len(options))) - {i for i, _ in choices}
+        excluded = omitted.union(state.get("excluded_options", ()))
+        if excluded:
+            state["excluded_options"] = sorted(excluded)
+            if len(options) - len(excluded) < 2:
+                state["l1_unavailable"] = "可核实的招募候选不足两人"
     if state.get("excluded_characters") and not state.get("l1_unavailable"):
         lineup = min(len(roster) for _, variants in state["options"] for roster in variants)
         if lineup < 5:
@@ -729,6 +742,8 @@ def reward(flow, decision, options, *, fallback=None, pools=None, preferred=()):
             if not horizon:
                 state["l1_unavailable"] = "局部排除后不足五人，剩余路线没有普通战可评估"
     if decision in ("mark", "role_mark"):
+        if excluded_draws:
+            state["excluded_characters"].update(excluded_draws)
         state["relay_boss_quests"] = [e.quest for e in horizon if e.kind == "boss" and e.teams > 1]
     if decision == "relic":
         state.update(relic_items=relic_items, fallback=fallback)

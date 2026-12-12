@@ -474,11 +474,41 @@ def pick_mark(value, options, pools, *, draw_count=MARK_DRAWS, fallback=None):
     return best, dict(baseline=before, pools=estimates, draw_count=draw_count)
 
 
-def mark_drafts(names, *, draw_count=MARK_DRAWS):
+def _mark_stratum(name):
+    profile = abilities.profile(name)
+    return abilities.official_role(name) or "", max(profile.values(), default=0), name
+
+
+def mark_drafts(names, *, draw_count=MARK_DRAWS, seed=260608):
     population = tuple(sorted(set(names)))
     if comb(len(population), draw_count) <= MARK_SAMPLES:
         return list(combinations(population, draw_count))
-    rng = Random(260608)
+    rng = Random(seed)
+    # Spread the remainder across role and ability ranks. Shuffle only after
+    # allocating seats: a draft can still contain several members of one role.
+    n = len(population)
+    ordered = sorted(population, key=_mark_stratum)
+    seats = MARK_SAMPLES * draw_count
+    shift = rng.randrange(n)
+    allocated = [ordered[(i * n + shift) // seats] for i in range(seats)]
+    for _ in range(32):
+        rng.shuffle(allocated)
+        groups = [tuple(sorted(allocated[i:i+draw_count])) for i in range(0, seats, draw_count)]
+        if len(set(groups)) == MARK_SAMPLES and all(len(set(g)) == draw_count for g in groups):
+            return groups
+    # Crowded small pools rarely admit a valid random partition. Choose
+    # least-used combinations first, with seeded tie breaking.
+    if n <= MARK_SAMPLES:
+        remaining = list(combinations(population, draw_count))
+        rng.shuffle(remaining)
+        counts = Counter()
+        groups = []
+        for _ in range(MARK_SAMPLES):
+            draft = min(remaining, key=lambda group: sum(counts[x] for x in group))
+            groups.append(draft)
+            remaining.remove(draft)
+            counts.update(draft)
+        return groups
     drafts = {}
     while len(drafts) < MARK_SAMPLES:
         draft = tuple(sorted(rng.sample(population, draw_count)))

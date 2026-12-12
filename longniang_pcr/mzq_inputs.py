@@ -314,7 +314,18 @@ class MZQInputs:
         master_nodes = {node: 1 for node in range(1, master + 1)}
         if not master_nodes.keys() <= self.cn["master_nodes"]:
             raise MZQInputError("account.master_nodes", "国服伙伴强化节点缺失")
-        alpha = growth.get("alpha_activated_node_ids", mods.get("alpha_activated_node_ids"))
+        snapshot = mods.get("alpha_snapshot")
+        if snapshot is None and "alpha" in growth:
+            from .alpha import for_run
+            snapshot = for_run(growth)
+        if snapshot is not None:
+            if snapshot.get("status") != "complete" or snapshot.get("unknown_ids") or "active_ids" not in snapshot:
+                raise MZQInputError("account.alpha_tree", "阿尔法节点未确认，禁止精确模拟")
+            alpha = snapshot["active_ids"]
+            if not isinstance(alpha, list):
+                raise MZQInputError("account.alpha_tree", "阿尔法节点列表无效")
+        else:
+            alpha = growth.get("alpha_activated_node_ids", mods.get("alpha_activated_node_ids"))
         if alpha is None:
             if "alpha_tree_full" in growth:
                 full = growth["alpha_tree_full"]
@@ -339,7 +350,7 @@ class MZQInputs:
         if len(mastery) != 32:
             raise MZQInputError("account.mastery_slots", "国服职能强化映射不完整")
         return dict(TalentSkillLevels=talent, TalentSkillNodeLevels=talent_nodes,
-                    MasterSkillNodeLevels=master_nodes, LabyrinthEnhancedNodeIds=list(alpha), RoleMastery=mastery)
+                    MasterSkillNodeLevels=master_nodes, LabyrinthEnhancedNodeIds=sorted(alpha), RoleMastery=mastery)
 
     def _relics(self, ledger):
         if not isinstance(ledger, Mapping) or ledger.get("verified") is False or not isinstance(ledger.get("items"), Mapping):

@@ -14,6 +14,7 @@ import time
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from longniang_pcr import alpha as alpha_input
 from longniang_pcr.chars import base_of, load_table
 from longniang_pcr.knight import ELEMENTS
 from longniang_pcr.mzq_inputs import ROLES
@@ -21,8 +22,6 @@ from longniang_pcr.paths import PORTRAIT_FORMAT_VERSION, PROJECT_ROOT
 
 
 SOURCE = "xinlongniang_import"
-# 国服 labyrinth_enhance_node 的完整节点编号，与 MZQ 的参考库一致。
-ALPHA_NODES = set(range(1, 42))
 
 
 def _object(raw, label):
@@ -185,10 +184,6 @@ def _growth(account, now, knight_data):
             "level": _integer(value[0], f"role_mastery.{key} 等级"),
             "stars": _integer(value[1], f"role_mastery.{key} 星数", 0, 5),
         }
-    alpha = account.get("alpha_nodes", [])
-    if not isinstance(alpha, list):
-        raise ValueError("新龙娘账号的 alpha_nodes 须为节点编号列表。")
-    alpha = {_integer(node, "alpha_nodes 节点编号", 1) for node in alpha}
     growth = {
         "source": SOURCE, "scanned_at": now, "levels": levels,
         "element_nodes": sum(level > 0 for level in talent.values()),
@@ -196,9 +191,9 @@ def _growth(account, now, knight_data):
         "master_nodes": sum(level > 0 for level in master.values()),
         "master_skill_node_levels": master,
         "mastery_slots": mastery,
-        "alpha_tree_full": alpha == ALPHA_NODES,
-        "alpha_activated_node_ids": sorted(alpha),
     }
+    if "alpha_nodes" in account:
+        growth = alpha_input.write_fields(growth, alpha_input.record(account["alpha_nodes"], "import"))
     # 国服属性节点按页、行、列编号，空格不占编号。
     tree = knight_data["element_tree"]
     caps = (cap for _, rows in tree for row in rows for cap in row if cap)
@@ -270,13 +265,20 @@ def import_account(source=None, *, data_dir=PROJECT_ROOT / "data"):
     count, unknown = _merge_portraits(account, portraits, table, official_roles, now)
     knight_path = data_dir / "knight_growth.json"
     growth = _growth(account, now, _object(knight_path.read_bytes(), knight_path.name))
+    previous = _object(original_growth, "现有强化档案") if original_growth else {}
+    locked = alpha_input.resolve(previous)["locked"]
+    if locked or "alpha_nodes" not in account:
+        for key in ("alpha", "alpha_activated_node_ids", "alpha_tree_full"):
+            if key in previous:
+                growth[key] = previous[key]
     backups = _write_outputs(((portraits_path, portraits, original_portraits),
                              (growth_path, growth, original_growth)))
     return {
         "source": source_path, "imported_count": count, "unknown_unit_ids": unknown,
         "levels": growth["levels"], "element_nodes": growth["element_nodes"], "master_nodes": growth["master_nodes"],
         "mastery_slot_count": sum(map(len, growth["mastery_slots"].values())),
-        "alpha_node_count": len(growth["alpha_activated_node_ids"]), "backups": backups,
+        "alpha_node_count": len(growth.get("alpha_activated_node_ids", [])) if alpha_input.resolve(growth)["status"] == "complete" else None,
+        "alpha_locked": locked, "backups": backups,
     }
 
 
@@ -296,7 +298,9 @@ def main(argv=None):
     levels = "、".join(f"{ELEMENTS[key]} {level}" for key, level in report["levels"].items())
     print("属性等级：" + (levels or "无记录"))
     print(f"属性节点 {report['element_nodes']} 个，大师节点 {report['master_nodes']} 个，"
-          f"职能精通 {report['mastery_slot_count']} 槽，阿尔法节点 {report['alpha_node_count']} 个。")
+          f"职能精通 {report['mastery_slot_count']} 槽，阿尔法节点 "
+          + ("未确认。" if report["alpha_node_count"] is None else f"{report['alpha_node_count']} 个。")
+          + ("手动锁定，已保留原设置。" if report["alpha_locked"] else ""))
     if report["backups"]:
         print("备份文件：")
         for path in report["backups"]:

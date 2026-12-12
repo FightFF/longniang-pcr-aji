@@ -16,6 +16,8 @@ from .pages import PageBook, to_norm
 # 名字 → （区域 x, y, w, h，字体："s" 左下角白字黑边 / "t" 顶栏深色字白边）
 FIELDS = {"chars": ((70, 650, 56, 32), "s"), "relics": ((162, 650, 56, 32), "s"),
           "chests": ((905, 16, 64, 34), "t"), "coins": ((1040, 16, 132, 34), "t")}
+# 「现在的状况」页右上角，首领地图隐藏顶栏时仍可见。
+STATUS_FIELDS = {"chests": ((857, 103, 110, 32), "t"), "coins": ((1020, 103, 220, 32), "t")}
 DIGIT_THR = {"s": 0.72, "t": 0.80}   # 一位数字至少这么像。录制里认对的最低：左下角 0.78，顶栏 0.84；别的数字套上去最高 0.57。
                                      # 顶栏不能再低：0.72 时“1”会被更宽的“4”模板抢走（14,180 读成 44,180）
 OVERLAP = 5               # 相邻两位的模板可以重叠这么多像素（模板带着 2 像素描边，挨着的数字描边是贴在一起的）
@@ -66,8 +68,8 @@ def _decode(roi: np.ndarray, tmpls: dict[str, np.ndarray], thr: float) -> tuple[
     return "".join(c[3] for c in picked), min(c[2] for c in picked)
 
 
-def read_field(book: PageBook, gray: np.ndarray, name: str) -> tuple[int | None, float]:
-    (x, y, w, h), fam = FIELDS[name]
+def read_field(book: PageBook, gray: np.ndarray, name: str, *, fields=FIELDS) -> tuple[int | None, float]:
+    (x, y, w, h), fam = fields[name]
     tm = {d: book.tmpl[f"dig_{fam}_{d}"] for d in "0123456789" if f"dig_{fam}_{d}" in book.tmpl}
     if len(tm) < 10:
         return None, 0.0
@@ -75,6 +77,11 @@ def read_field(book: PageBook, gray: np.ndarray, name: str) -> tuple[int | None,
     if not text or len(text) > 6 or (len(text) > 1 and text[0] == "0"):
         return None, low
     return int(text), low
+
+
+def read_status_counts(book: PageBook, norm: np.ndarray) -> dict[str, int | None]:
+    gray = cv2.cvtColor(norm, cv2.COLOR_BGR2GRAY)
+    return {name: read_field(book, gray, name, fields=STATUS_FIELDS)[0] for name in STATUS_FIELDS}
 
 
 def read_hud(book: PageBook, img: np.ndarray) -> Hud:

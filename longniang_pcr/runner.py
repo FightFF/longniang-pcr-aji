@@ -67,6 +67,7 @@ class Runner:
                  ask: Callable[[str], str] | None = None):
         self.dev, self.book, self.human, self.log, self.stop = dev, book, human, log, stop
         self.step_mode = step_mode
+        self.fast_actions = False
         self.limits = limits or Limits()
         self.ask = ask or _default_ask
         self.t0 = time.time()
@@ -129,7 +130,12 @@ class Runner:
 
     # ---- 看 ----
     def look(self) -> Seen:
+        grabber = getattr(self.dev, "grabber", None)
+        before = getattr(grabber, "name", None)
         img = self.dev.screenshot()
+        if grabber is not None and before != grabber.name:
+            self.log.event("capture_fallback", previous=before, current=grabber.name)
+            self.log.say(f"      {before}截图异常，已切换到{grabber.name}。")
         self.log.keep(img)
         return Seen(img, self.book.recognize(img))
 
@@ -248,14 +254,46 @@ class Runner:
 
     def wait_leave(self, page: str, timeout: float = 8.0) -> bool:
         """等当前页面消失（点击生效的标志）。超时返回 False。"""
-        end = time.time() + timeout
-        while time.time() < end:
+        end = time.monotonic() + timeout
+        previous = None
+        frozen_since = None
+        extended = False
+        while time.monotonic() < end:
             self._check_limits()
             s = self.look()
             if s.page != page:
                 return True
+            if timeout >= 3 and not extended:
+                # 只在整幅画面连续静止时延长一次。短轮询和正常过场保持原节奏。
+                now = time.monotonic()
+                sample = s.img[::8, ::8]
+                if previous is None or not np.array_equal(previous, sample):
+                    previous, frozen_since = sample.copy(), now
+                elif now - frozen_since >= 2 and now + self.limits.poll >= end:
+                    extra = min(timeout, 6.0)
+                    end += extra
+                    extended = True
+                    self.log.event("static_page_wait", page=page, extra=extra)
             self.stop.sleep(self.limits.poll)
         return False
+
+    def _confirm_action(self, seen, label):
+        """截图阻塞期间可能已停机、手动接管或跳页。只重读画面，不重发触摸。"""
+        started = time.monotonic()
+        again = self.look()
+        for attempt in range(2):
+            self._check_limits()
+            if self.yield_to_hands(seen.page):
+                self.log.event("skip_changed", page=seen.page, now="", label=label, why="hands")
+                return False
+            if again.page != seen.page:
+                self.log.say(f"      画面已经变成「{again.res.name}」了，取消操作，重新看。")
+                self.log.event("skip_changed", page=seen.page, now=again.page, label=label)
+                return False
+            if attempt or time.monotonic() - started < 1:
+                return True
+            self.log.event("slow_capture_recheck", page=seen.page, label=label)
+            again = self.look()
 
     # ---- 点 ----
     def swipe(self, seen: Seen, start: tuple[float, float], end: tuple[float, float], label: str,
@@ -289,10 +327,7 @@ class Runner:
         if self.yield_to_hands(seen.page):
             self.log.event("skip_changed", page=seen.page, now="", label=label, why="hands")
             return "changed"
-        again = self.look()
-        if again.page != seen.page:
-            self.log.say(f"      画面已经变成「{again.res.name}」了，这一下不拖，重新看。")
-            self.log.event("skip_changed", page=seen.page, now=again.page, label=label)
+        if not self._confirm_action(seen, label):
             return "changed"
         t0 = time.time()
         self._own_touch(True)
@@ -310,8 +345,11 @@ class Runner:
     def _react(self, seen: Seen, think: bool) -> float:
         """点之前还要等多久。反应时间（think=True 是“想一想”的时间）从看到这个画面那一刻算起：
         中间认卡、排队伍、推演已经花掉的时间算在里面，只补上还差的那一截；最少也留一小下（REACT_FLOOR）。"""
-        want = self.human.react_delay(think)
         spent = max(0.0, time.time() - getattr(seen, "t", time.time()))
+        if self.fast_actions:
+            # 仅压缩额外等待。页面稳定、手动接管、触摸前复查仍由原流程负责。
+            return max(0.03, (0.20 if think else 0.08) - spent)
+        want = self.human.react_delay(think)
         return max(min(want, REACT_FLOOR), want - spent)
 
     def tap(self, seen: Seen, box: NBox, label: str, think: bool = False) -> str:
@@ -344,10 +382,7 @@ class Runner:
         if self.yield_to_hands(seen.page):           # 你刚才自己点过：就算还是同一个页面，里面选了什么也可能变了
             self.log.event("skip_changed", page=seen.page, now="", label=label, why="hands")
             return "changed"
-        again = self.look()                          # 等的这段时间里画面可能变了：点之前总是再看一眼
-        if again.page != seen.page:
-            self.log.say(f"      画面已经变成「{again.res.name}」了，这一下不点，重新看。")
-            self.log.event("skip_changed", page=seen.page, now=again.page, label=label)
+        if not self._confirm_action(seen, label):
             return "changed"
         self._own_touch(True)
         try:

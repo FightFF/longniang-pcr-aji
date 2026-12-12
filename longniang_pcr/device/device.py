@@ -12,7 +12,7 @@ from typing import Any, Protocol
 import numpy as np
 
 from . import discover
-from .nemu_ipc import call_with_timeout
+from .nemu_ipc import NemuTimeout, call_with_timeout
 
 
 class DeviceError(RuntimeError):
@@ -55,7 +55,6 @@ class Device:
         self.grabber = grabber
         self.size: tuple[int, int] = (0, 0)
         self._pressed = False
-        self._fail = 0
 
     # ---- 连接 ----
     @classmethod
@@ -67,10 +66,10 @@ class Device:
             raise DeviceError(str(e)) from e
         nemu = discover.open_nemu(t, rep)
         grab = discover.Grabber(t, nemu)
-        if not grab.pick(rep):
+        img = grab.pick_frame(rep)
+        if img is None:
             raise DeviceError("截不到模拟器的画面（MuMu 接口和 ADB 都试过了）。先跑一次“连接测试”看看哪里不对。")
         dev = cls(t, nemu, grab)
-        img = dev.screenshot()
         dev.size = (img.shape[1], img.shape[0])
         return dev
 
@@ -85,26 +84,29 @@ class Device:
 
     # ---- 截图 ----
     def screenshot(self) -> np.ndarray:
-        last: Exception | None = None
+        channel = self.grabber.name
         for attempt in range(3):
             try:
-                if self.grabber.name == "MuMu 接口":
-                    img = call_with_timeout(self.grabber.grab, 5.0)
-                else:
-                    img = self.grabber.grab()
-                if isinstance(img, np.ndarray) and img.ndim == 3 and img.shape[0] > 100:
-                    self._fail = 0
+                if channel == "MuMu 接口" and self.grabber.native_timed_out:
+                    raise NemuTimeout("上次截图超时，已停用该通道")
+                img = (call_with_timeout(self.grabber.grab, 5.0) if channel == "MuMu 接口"
+                       else self.grabber.grab())
+                if self.grabber.valid_frame(img, self.size):
                     return img
-                last = DeviceError("截图是空的")
-            except Exception as e:  # noqa: BLE001
-                last = e
-            time.sleep(0.2 * (attempt + 1))
-        self._fail += 1
-        if self.grabber.name == "MuMu 接口" and self._fail >= 2:
-            self.grabber.nemu = None                      # MuMu 接口连续失败：退到 ADB 截图
-            if self.grabber.pick(None):
-                return self.grabber.grab()
-        raise DeviceError(f"截图失败：{type(last).__name__}: {last}")
+                last = DeviceError(f"截图无效或分辨率变化：{getattr(img, 'shape', None)}")
+            except NemuTimeout as exc:
+                self.grabber.native_timed_out = True
+                last = exc
+                break
+            except Exception as exc:  # noqa: BLE001
+                last = exc
+            if attempt < 2:
+                time.sleep(0.2 * (attempt + 1))
+        # 本次调用内切换。超时的 DLL 线程可能还在写缓冲区，后续只走 ADB。
+        img = self.grabber.pick_frame(skip=channel, size=self.size)
+        if img is not None:
+            return img
+        raise DeviceError(f"{channel}截图失败，备用通道不可用：{type(last).__name__}: {last}") from last
 
     # ---- 触摸 ----
     def _clamp(self, x: float, y: float) -> tuple[int, int]:

@@ -3,7 +3,7 @@ import json
 from math import floor
 from types import SimpleNamespace
 
-from longniang_pcr import knight, labyrinth_env, mastery
+from longniang_pcr import alpha_combat, knight, labyrinth_env, mastery
 from longniang_pcr.battle_panels import apply_growth, prepare_player_base
 
 STATS = dict(atk="atk", matk="magic_str", hp="hp", pdef="def", mdef="magic_def",
@@ -90,12 +90,11 @@ def account_panel(data, name, loan, mods, stage):
     attr = data.attrs.get(name)
     profile = mods.get("knight") or {}
     role = {} if loan else mastery.battle_growth(name, mods.get("mastery_slots"))
-    full_alpha = labyrinth_env.for_stage(stage) and profile.get("alpha_tree_full") is True
-    if full_alpha:
-        role = {key: role.get(key, 0) + labyrinth_env.ALPHA_FULL_MASTERY.get(key, 0)
-                for key in role.keys() | labyrinth_env.ALPHA_FULL_MASTERY.keys()}
-    apply_growth(stats, unit["atk"], knight.bonuses(profile).get(attr, {}),
-                 labyrinth_env.ALPHA_FULL_STATS if full_alpha else {}, role)
+    ids = alpha_combat.resolve_ids(mods, profile) if labyrinth_env.for_stage(stage) else None
+    stats_bonus, mastery_bonus = alpha_combat.modifiers(ids) if ids is not None else ({}, {})
+    role = {key: role.get(key, 0) + mastery_bonus.get(key, 0)
+            for key in role.keys() | mastery_bonus.keys()}
+    apply_growth(stats, unit["atk"], knight.bonuses(profile).get(attr, {}), stats_bonus, role)
     for stat in ("atk", "matk", "pdef", "mdef"):
         stats.setdefault(stat, 0.0)
 

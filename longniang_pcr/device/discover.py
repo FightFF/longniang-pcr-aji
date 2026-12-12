@@ -12,7 +12,7 @@ import numpy as np
 
 from . import mumu, win32
 from .adb import Adb
-from .nemu_ipc import NemuIpc, call_with_timeout
+from .nemu_ipc import NemuIpc, NemuTimeout, call_with_timeout
 
 GAME_HINT = re.compile(r"priconne|princessconnect", re.I)
 DEFAULT_GAME = "com.bilibili.priconne"  # 公主连结国服（B 服）
@@ -305,26 +305,43 @@ class Grabber:
         self.nemu = nemu
         self.name = ""
         self._fn: Any = None
+        self.native_timed_out = False
 
     def pick(self, rep: Any | None = None) -> bool:
+        return self.pick_frame(rep) is not None
+
+    def pick_frame(self, rep=None, *, skip="", size=(0, 0)):
+        """返回选中通道的首张有效图，避免切换成功后再次阻塞。"""
         options = []
-        if self.nemu is not None:
+        if self.nemu is not None and not self.native_timed_out:
             options.append(("MuMu 接口", self.nemu.capture))
-        options.append(("ADB 原始", self.t.adb.screencap_raw))
-        options.append(("ADB PNG", self.t.adb.screencap_png))
+        # ADB 默认屏幕与 MuMu 的独立游戏屏幕不一定相同。
+        if self.nemu is None or self.nemu.display_id == 0:
+            options.append(("ADB 原始", self.t.adb.screencap_raw))
+            options.append(("ADB PNG", self.t.adb.screencap_png))
         for name, fn in options:
+            if name == skip:
+                continue
             try:
-                img = fn()
-                if isinstance(img, np.ndarray) and img.ndim == 3 and img.shape[0] > 100:
+                img = call_with_timeout(fn, 5.0) if name == "MuMu 接口" else fn(timeout=5.0)
+                if self.valid_frame(img, size):
                     self.name, self._fn = name, fn
-                    return True
+                    return img
             except Exception as e:  # noqa: BLE001
+                if isinstance(e, NemuTimeout):
+                    self.native_timed_out = True
                 if rep is not None:
                     rep.warn(f"截图方式「{name}」不可用：{type(e).__name__}: {e}")
-        return False
+        return None
+
+    @staticmethod
+    def valid_frame(img, size):
+        return (isinstance(img, np.ndarray) and img.ndim == 3 and img.shape[2] == 3
+                and min(img.shape[:2]) > 100 and img.dtype == np.uint8
+                and (size == (0, 0) or img.shape[1::-1] == size))
 
     def grab(self) -> np.ndarray:
-        return self._fn()
+        return self._fn() if self.name == "MuMu 接口" else self._fn(timeout=5.0)
 
 
 def bench(fn: Any, n: int, warmup: int = 1) -> tuple[list[float], Any]:

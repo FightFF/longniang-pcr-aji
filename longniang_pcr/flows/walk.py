@@ -77,7 +77,7 @@ from ..vision import tiles as TL
 from ..vision.pages import to_norm
 from .survey import Survey
 from .. import guilds as GD
-from .. import knight, openings, paths
+from .. import alpha, knight, openings, paths
 from .. import accessories as AC
 from .. import loot as LT
 from .. import tiers as TR
@@ -410,6 +410,24 @@ class Walk:
         self.combined_policy = combined_policy
         self.combined_rewards_required = combined_rewards_required or combined_policy is not None
         self.estimate = estimate
+        self._mzq_paused = False
+        self.alpha_snapshot = None
+        growth_path = getattr(advisor, "account_growth", None)
+        if isinstance(growth_path, (Path, str)):
+            try:
+                growth = alpha.read(Path(growth_path))
+            except (OSError, ValueError) as exc:
+                growth = {}
+                self.r.log.event("alpha_read_error", reason=str(exc))
+            self.alpha_snapshot = snap = alpha.for_run(growth)
+            supported = {row["node_id"] for row in alpha.catalog()["nodes"] if row["v53_delta"]}
+            active = set(snap["active_ids"])
+            self.r.log.event("alpha_snapshot", snapshot=snap, model_panel_ids=sorted(active & supported),
+                             outside_panel_ids=sorted(active - supported), mzq_enabled=self.estimate)
+            if snap["source"] == "default_full":
+                self.r.log.say("  阿尔法强化默认全满。")
+            else:
+                self.r.log.say(f"  阿尔法已确认 {len(active)}/{len(alpha.node_ids())}，来源 {snap['source']}。")
         self.last_est: dict[str, Any] | None = None  # 这一场上场的那队估算下来会怎样（打完和真的结果一起记下来，以后拿来校）
         # 开局看首领（2026-11-18 用户定的）：到了区域 1 的地图先点进度条上的两个 BOSS 图标，看这一局区域 3 首领和最终首领是谁——
         # boss_avoid 里写了的首领直接撤退重开；别的就记下它们要什么（坦克、降魔攻……），招募时对应着拿
@@ -536,6 +554,8 @@ class Walk:
         self.mid_area = False                        # 接手以后还没看过图：第一次看图是从区域中途看起的
         self.pass_block: str | None = None           # 勾了接着打时：通行证不够出发的那句话先留着，点了「出发」真到了公会选择页（没有进行中的一局）再停
         self.want_retreat = False
+        self._retreat_request = None
+        self._map_counts = {}
         self.why_retreat = ""
         self.moves: list[str] = []                   # 走过的格子类型
         self.battles = 0
@@ -594,6 +614,12 @@ class Walk:
     def _read_hud(self, img: np.ndarray) -> int | None:
         """读地图上的角色数 / 遗物数 / 宝箱数 / 金币。前三个一局里只增不减：读到比上次小的就不信（多半是漏了一位）。"""
         h = HUD.read_hud(self.r.book, img).as_dict()
+        self._merge_hud(h)
+        # 只有本帧可信读数能作为低分重开的依据，展示仍可使用缓存。
+        self._map_counts = {k: v for k, v in h.items() if v is not None and v == self.hud.get(k)}
+        return h["chars"] if h["chars"] == self.hud["chars"] else None
+
+    def _merge_hud(self, h):
         new = dict(self.hud)
         for k, v in h.items():
             if v is None:
@@ -606,7 +632,6 @@ class Walk:
         if new != self.hud:
             self.hud = new
             self.r.log.event("hud", **new, moves=len(self.moves))
-        return h["chars"] if h["chars"] == new["chars"] else None
 
     def _advance_reward_count(self, key):
         count = self.reward_counts.get(key, self.hud.get(key))
@@ -663,6 +688,16 @@ class Walk:
                 self.settled = "hold"
                 r.log.event("settle", decision="hold", score=sc, want=want, why="incomplete_history")
                 raise Hold(f"续打前的战斗数未知，估分下限 {sc:,}，无法确定是否达到 {want:,}。保留本局，停在最终首领前")
+            r.pause(self.beat)
+            fresh = r.look()
+            if fresh.page == "map":
+                self._read_hud(fresh.img)
+                self._say_final_score()
+            if (fresh.page != "map" or not {"chars", "relics"} <= self._map_counts.keys()
+                    or self.final_score != sc):
+                self.settled = "hold"
+                r.log.event("settle", decision="hold", score=self.final_score, want=want, why="score_unstable")
+                raise Hold("终局低分复核不一致或读数缺失，保留本局")
             self.settled, self.restart = "redo", True
             self.why_retreat = f"估分 {sc:,} 不到你定的 {want:,}，不结算，撤退重打"
             r.log.event("settle", decision="redo", score=sc, want=want)
@@ -724,6 +759,28 @@ class Walk:
         self.r.pause(self.beat)
         return 0
 
+    def _retry_model_scan(self, reason, *, relay):
+        """重建本次编队，不消耗实战重试次数，也不复用失效的队伍占用。"""
+        key = (self.battles, self.attempt, self._boss_teams() if relay else 1)
+        if getattr(self, "_model_scan_key", None) != key:
+            self._model_scan_key, self._model_scans = key, 0
+        self._model_scans += 1
+        self.r.log.event("model_replan", n=self.battles + 1, attempt=self.attempt,
+                         relay=relay, reason=reason, scan=self._model_scans)
+        if self._model_scans > 2:
+            raise Halt(f"L1/L2 两次重扫后仍无法确认阵容，保留本局。{reason}")
+        self.r.log.say(f"      {reason}。重新扫描并由 L1/L2 配队（{self._model_scans}/2）。")
+        self.team_changed = self.equip_done = self.auto_done = False
+        self.road_preview = self.boss_preview = None
+        self.full_tabs = set()
+        if relay:
+            self._prepare_boss_teams()
+            self.tb = None
+        else:
+            self.tb = self._new_tb(self.tb["boss_tab"])
+            self.tb.update(phase="rescan", named_rescan=True)
+        self.r.pause(self.beat)
+
     def _joint_boss_fallback(self, reason: str) -> None:
         self.r.log.event("joint_boss_fallback", reason=reason, attempt=self.attempt)
         explanation = {
@@ -748,6 +805,9 @@ class Walk:
             self._prepare_boss_teams()
             self._relay_resume = resume
             self.team_changed = self.equip_done = self.auto_done = False
+            return
+        if self.combined_policy is not None or self.combined_rewards_required:
+            self._retry_model_scan(explanation, relay=True)
             return
         if ("by_name" in (self.joint_boss_scan or {}) and self.tb and
                 reason in ("card_missing_or_ambiguous", "card_unavailable", "tap_unverified")):
@@ -855,6 +915,10 @@ class Walk:
                 r.log.say(f"      注意：看全图时判断从这格能去 {'/'.join(row_name(y) for y in guess) or '（无）'}，"
                           f"实际发光的是 {'/'.join(row_name(y) for y in glow)}，以实际为准。")
                 r.log.event("edge_mismatch", area=self.area, col=self.col, ly=self.cur_ly, guess=guess, glow=glow)
+                # 实际亮格推翻了缓存连线，旧图不能再证明走不到目标。
+                self.area_map = self.plan = None
+                self.visible_route_area = self.area
+                return self._visible_tile(rc)
         for ly, t in by_row.items():                 # 走到跟前看得更清楚：补上这一列的格子类型
             m.set_tile(self.col + 1, ly, t.kind, True)
         plan = make_plan(m, self.col + 1, glow, self.edge_thr, self._route_values(), self._extreme_mode())
@@ -1015,14 +1079,21 @@ class Walk:
         r = self.r
         before, area = self.ev_before or {}, self.ev_area
         self.ev_before = None
-        gain = TR.event_gain(before, self.hud)
+        gain = TR.event_gain(before, self._map_counts)
         self.event_gains.append(gain)
-        r.log.event("event_gain", area=area, gain=gain, before=before, after=dict(self.hud))
+        r.log.event("event_gain", area=area, gain=gain, before=before, after=dict(self._map_counts))
         if gain is None:
             return
         r.log.say(f"      刚才那个事件拿到的东西折成分数约 {gain:.0f}。")
         low, areas = self.reroll["event_min"], self.reroll["areas"]
         if self.tier.reroll and low > 0 and area <= areas and gain < low and not self.want_retreat:
+            r.pause(self.beat)
+            fresh = r.look()
+            if fresh.page == "map":
+                self._read_hud(fresh.img)
+            if fresh.page != "map" or TR.event_gain(before, self._map_counts) != gain:
+                r.log.event("event_restart_skipped", area=area, why="unstable_hud")
+                return
             self.want_retreat, self.restart = True, True
             self.why_retreat = f"区域 {area} 的事件只拿到约 {gain:.0f} 分（{self.tier.name}：前 {areas} 个区域的事件低于 {low:.0f} 分就重开）"
             r.log.say(f"      {self.why_retreat}：撤退重开。")
@@ -1049,12 +1120,21 @@ class Walk:
         if self.afk is not None:
             self.afk.done(s.res.name)
         self.r.log.event("rejoined", page=s.page, moves=len(self.moves), was_fighting=self.fighting)
+        self._map_counts = {}
+        self.ev_before = None
+        self._retreat_request = None
+        if self.want_retreat and not self.ended:
+            self.want_retreat = self.restart = False
+            raise Halt("重连后无法确认原撤退条件，保留本局")
         self.rejoin, self.rejoin_taps, self.pass_unsure = False, 0, True
         self.departed = self.seen_confirm = True
         self.fighting = self.arriving = False
         self.tag_attempts.clear()
         self.tag_result = None
         self.pending, self.tb = None, None
+        self.road_preview = self.boss_preview = None
+        if self.battle_kind == "boss" and self.combined_policy is not None:
+            self._prepare_boss_teams()
         self.map_idle = self.arrive_wait = 0
 
     BATTLE_TICK = 60.0                               # 计时器这么久没动过，才算“这场仗卡住了”（放 UB 动画时它会停几秒，不会停这么久）
@@ -1213,7 +1293,9 @@ class Walk:
         if policy is None or self.advisor is None:
             return False, None
         key = journey_combined.fingerprint((decision, self.area, self.col, self.battles, options, kwargs,
-                                           self.run_units, self.bosses, self.hud, self.series,
+                                           getattr(self, "alpha_snapshot", None),
+                                           self.run_units, self.run_unnamed, self.unknown_joins, self.bosses,
+                                           journey_inputs.reward_hud(self), self.series, self.teams_mid, self.teams_final,
                                            self._verified_relics(), policy.evidence_key(self.advisor, ())))
         saved = getattr(self, "_combined_reward_job", None)
         if saved is None or saved[0] != key:
@@ -1227,13 +1309,25 @@ class Walk:
             else:
                 if state is None:
                     hud = journey_inputs.reward_hud(self)
-                    self.r.log.event("combined_reward_skip", decision=decision,
-                                     reason="奖励候选、名单、遗物或后续战斗未核实",
-                                     named=len(self.run_units), members=hud.get("chars"),
-                                     relics_verified=self._verified_relics() is not None)
-                elif state.get("excluded_characters"):
+                    verified = self._verified_relics() is not None
+                    missing = []
+                    if decision != "opening":
+                        if self.unknown_joins or self.run_unnamed or len(self.run_units) != hud.get("chars"):
+                            missing.append("本局名单未核齐")
+                        if not verified:
+                            missing.append("遗物未核实")
+                    if not self.chars.owned():
+                        missing.append("账号角色未读取")
+                    reason = "、".join(missing) or "无可评估的奖励候选或后续战斗"
+                    self.r.log.event("combined_reward_skip", decision=decision, reason=reason,
+                                     named=len(self.run_units), members=hud.get("chars"), relics_verified=verified)
+                    self.r.log.say(f"      L1/L2 奖励估值跳过。{reason}。")
+                elif state.get("excluded_characters") or state.get("excluded_options"):
                     self.r.log.event("combined_reward_excluded", decision=decision,
-                                     characters=state["excluded_characters"], options=state["excluded_options"])
+                                     characters=state.get("excluded_characters", {}), options=state["excluded_options"])
+                    if decision == "recruit" and state["excluded_options"]:
+                        slots = "、".join(str(i + 1) for i in state["excluded_options"])
+                        self.r.log.say(f"      招募第 {slots} 格未核实或已在队，不参与模型比较。")
             future = policy.nominate_reward(state) if state is not None else None
             saved = self._combined_reward_job = key, future, time.monotonic() + REWARD_DECISION_TIMEOUT
         _, future, deadline = saved
@@ -1403,6 +1497,9 @@ class Walk:
             self.passes += 1
         self.fighting = self.arriving = False
         self.pending, self.tb = None, None
+        self.road_preview = self.boss_preview = None
+        if self.battle_kind == "boss" and self.combined_policy is not None:
+            self._prepare_boss_teams()
         self.map_idle = self.arrive_wait = 0
         r.log.shot(s.img, "takeover", png=True)
         r.log.say(f"      {how}：有一局正在进行中。这一次勾了「接着打进行中的一局」，从这里接手——")
@@ -1444,6 +1541,8 @@ class Walk:
 
     def _complete_resume_roster(self, panel, expected):
         r = self.r
+        counts = HUD.read_status_counts(r.book, to_norm(panel.img))
+        self._merge_hud({k: v for k, v in counts.items() if self.hud.get(k) is None})
         # 角色与全部属性两项都应高亮，否则会漏掉当前属性筛选之外的人。
         for x, y, box, label in ((108, 108, (170, 102, 120, 29), "角色"),
                                  (81, 169, (102, 167, 73, 28), "全部属性")):
@@ -1507,6 +1606,36 @@ class Walk:
         r.log.shot(s.img, "map_no_glow", png=True)
         raise Halt("地图往返找过以后，仍然没看到发光（能走）的格子。请拖回人物所在的位置再试")
 
+    def _request_retreat(self, s, box, label):
+        self._retreat_request = None
+        if not self.want_retreat or not self.why_retreat or self.ended:
+            raise Halt("撤退条件不完整，保留本局")
+        if self._tap_wait(s, box, label) == "tapped":
+            self._retreat_request = (self.why_retreat, self.area, len(self.moves), self.attempt)
+
+    def _confirm_retreat(self, s):
+        r = self.r
+        if self.ended:
+            r.wait_leave(s.page)
+            return
+        expected = (self.why_retreat, self.area, len(self.moves), self.attempt)
+        if not self.want_retreat or self._retreat_request != expected:
+            r.log.event("retreat_blocked", reason="no_matching_request")
+            raise Halt("撤退弹窗与当前行程的撤退请求不匹配，未确认，保留本局")
+        refund, button = (k in r.book.marks and r.book.has_mark(s.img, k)
+                          for k in ("end3_refund", "end3_retreat"))
+        if refund and button:
+            box, label = BOX["end3.retreat"], "撤退（无报酬，退回通行证）"
+        elif not refund and not button and r.book.has_mark(s.img, "end_refund"):
+            box, label = BOX["end.ok"], "确认（撤退，退回通行证）"
+        else:
+            r.log.shot(s.img, "end_without_refund", png=True)
+            raise Halt("撤退按钮或退票提示不完整，未确认，保留本局")
+        self._retreat_request = None
+        if r.tap(s, box, label) == "tapped":
+            self.ended = True
+        r.wait_leave(s.page)
+
     def _on_map(self, s: Seen) -> None:
         r = self.r
         if not self.seen_confirm:
@@ -1531,7 +1660,7 @@ class Walk:
                     return
                 r.log.say("      选人地图上的路线尚未点亮，邀请后再确认路线。")
             if self.want_retreat:
-                self._tap_wait(s, BOX["map.retreat"], f"撤退（无报酬）——{self.why_retreat}")
+                self._request_retreat(s, BOX["map.retreat"], f"撤退（无报酬）——{self.why_retreat}")
             else:
                 self.opening_checked = True
                 self._tap_wait(s, (622, 387, 30, 22), "点击当前起点，返回角色选择")
@@ -1573,6 +1702,10 @@ class Walk:
                     self.scout_step = 1  # 区域 3 已经过了，只补最终首领
                 if self._scout_bosses(s):
                     return
+        if rc and any(t.label == "boss" for t in rc) and not self.want_retreat and self.area not in (3, 5):
+            r.log.event("boss_area_unconfirmed", area=self.area, read=area)
+            r.pause(self.beat)
+            return
         if rc and any(t.label == "boss" for t in rc) and not self.want_retreat and not self._boss_ok():
             if self.area == 5 and self.final_stop:           # 最终首领跟前：没勾门票就停下；勾了看分数——够了打，不够撤退重打
                 self.at_final = True
@@ -1598,7 +1731,7 @@ class Walk:
             self.want_retreat, self.why_retreat = True, "只看全图，不走"
         if self.want_retreat:
             if rc or self.map_idle >= 2:             # 有发光的格子 = 这一格的内容已经处理完了
-                self._tap_wait(s, BOX["map.retreat"], f"撤退（无报酬）——{self.why_retreat}")
+                self._request_retreat(s, BOX["map.retreat"], f"撤退（无报酬）——{self.why_retreat}")
                 self.map_idle = 0
             else:
                 self.map_idle += 1
@@ -1674,7 +1807,7 @@ class Walk:
         """两个首领看完了：要重开的重开；不重开就记下它们要什么，招募时对应着拿。"""
         r = self.r
         why = TR.boss_verdict(self.bosses, self.reroll["boss_want"] if self.tier.reroll else [], self.boss_avoid)
-        if why and not (self.took_over and self.area > 1):  # 中途补情报用于后续编队，不用开局筛选条件重开
+        if why and not self.took_over:  # 中途补情报用于后续编队，不用开局筛选条件重开
             self.want_retreat, self.restart = True, True
             self.why_retreat = why
             r.log.say(f"      {self.why_retreat}：撤退重开。")
@@ -1706,11 +1839,14 @@ class Walk:
         kind = key[5:]
         r.log.say(f"      这一格是：{MOVE_NAMES[kind]}")
         r.log.event("move_type", kind=kind, score=round(score, 3), sure=round(sure, 3))
+        if kind == "boss" and self.area not in (3, 5):
+            self._tap_wait(s, BOX["move.cancel"], "取消移动，回地图核对首领区域")
+            return
         if kind == "boss" and not self._boss_ok() and self.area == 5 and self.final_stop and not self.settled:
             self.at_final = True                     # 地图上没认出下一格是首领、到了确认框才知道：在这里按分数定
             if self.final_score is None:
                 self._say_final_score()
-            if self.final_score is None and self.settle_spend and self.settle_score > 0:
+            if self.settle_spend and self.settle_score > 0 and (self.final_score is None or self.final_score < self.settle_score):
                 self._tap_wait(s, BOX["move.cancel"], "取消移动，回地图复读终局分数")
                 self._final_gate()
                 if self.settled == "redo":
@@ -1736,9 +1872,11 @@ class Walk:
         if kind != "normal":
             self.road_preview = None
         if kind == "event":                      # 事件完了以后回到地图，拿前后的数字算这个事件给了多少
-            self.ev_before, self.ev_area = dict(self.hud), self.area
+            self.ev_before, self.ev_area = dict(self._map_counts), self.area
             self.slot_bets, self.bet_watch = 0, 0
+        self._map_counts = {}
         self.attempt, self.boss_extra = 0, 0
+        self._mzq_paused = False
         self.mzq_relay_required = False
         self.enemy, self.tweak, self.enemy_done, self.enemy_tries = None, None, False, 0
         self.enemy_stage, self.enemy_levels, self.enemy_max_hp = None, (), None
@@ -1817,7 +1955,10 @@ class Walk:
     def _advance_boss_team(self, s: Seen, tab: int, note: str) -> None:
         """Use the lower-right button sequence confirmed in the live BOSS run."""
         r = self.r
-        if (self.first_boss_setup or self.joint_boss_scan is not None) and tab <= self._boss_teams():
+        if self.combined_policy is not None and not set(range(1, min(tab, self._boss_teams() + 1))) <= self.boss_ready_tabs:
+            self._retry_model_scan("首领前序队伍未核对", relay=True)
+            return
+        if (self.first_boss_setup or self.joint_boss_scan is not None or self.combined_policy is not None) and tab <= self._boss_teams():
             self.boss_ready_tabs.add(tab)
         if tab < 3:
             if r.tap(s, BOX["team.start"], f"队伍{tab + 1}（队伍 {tab}：{note}）") != "changed":
@@ -1871,6 +2012,10 @@ class Walk:
         if n == self.hands_seen:
             return
         self.hands_seen = n
+        if self.want_retreat and not self.ended:
+            self._retreat_request = None
+            self.want_retreat = self.restart = False
+            raise Halt("手动操作后撤退条件可能已改变，取消自动撤退，保留本局")
         redo = []
         if page in ("dlg_team", "battle_ready") and (
                 self.joint_boss_scan is not None or self.mzq_relay_required and self.battle_kind == "boss"):
@@ -1878,6 +2023,10 @@ class Walk:
             if page == "battle_ready":
                 self.enemy_done = False
             redo.append("重新确认首领队伍占用")
+        elif page in ("dlg_team", "battle_ready") and self.battle_kind == "boss" and self.combined_policy is not None:
+            self.boss_preview = None
+            self._prepare_boss_teams()
+            redo.append("重新核对首领编队")
         elif page == "dlg_team" and self.first_boss_setup:
             self._prepare_boss_teams()
             redo.append("重新确认首领队伍占用")
@@ -2699,7 +2848,7 @@ class Walk:
             plans[n] = ST.plan_of(roster, [lookup[name] for name in team], profile, self.weak, tweak, targets)
         return plans
 
-    def _paired_relay_proposals(self, joint, opening, eligible, answer):
+    def _rule_pair_proposals(self, joint, opening, eligible):
         if len(eligible) < 10:
             return
         first, second = self._joint_boss_specs(joint["rows"], eligible)
@@ -2713,17 +2862,13 @@ class Walk:
                 used.add(signature)
                 starters.append((source, names))
 
-        if formation := answer.get("team"):
-            add("l1l2", [opening.names[str(uid)] for uid, _ in formation])
-
         def pick(spec, units, side, excluded):
             return [unit.name for unit in ST.choose_team(
                 units, "boss", spec.weak, spec.attempt, tweak=spec.tweak, side=side, targets=spec.targets,
                 profile=spec.profile, exclude_teams=excluded,
             ).team]
 
-        covered = {ST.team_side([first_units[name] for name in names]) for _, names in starters}
-        sides = (first.side, *(side for side in ST.SIDES if side not in covered), *ST.SIDES)
+        sides = (first.side, *ST.SIDES)
         for side in dict.fromkeys(sides):
             if len(starters) >= 3:
                 break
@@ -2751,7 +2896,7 @@ class Walk:
         count = self._boss_teams()
         if policy is None or self.area not in (3, 5) or count not in (2, 3) or not joint:
             return RelayStatus.INACTIVE
-        judge = getattr(self, "estimate", True)
+        judge = self._mzq_enabled()
         if joint.get("combined_relay"):
             return RelayStatus.READY
         if row != 1 or self.boss_ready_tabs or self.advisor is None:
@@ -2761,10 +2906,6 @@ class Walk:
         units, _, _ = joint["rows"][1]
         names, mods = self._combined_inputs(units, minimum=5 * count)
         stage = self._combined_stage(policy)
-        if self.mzq_relay_required and not self.attempt and (stage is None or mods is None
-                or mods.get("offline_partial_roster") or "offline_relics" in mods):
-            self._relay_skip(joint, "缺少已核对的 MZQ 接力输入")
-            return RelayStatus.INPUTS
         missing = [label for label, valid in (("接力名单", bool(names)), ("首领任务", stage is not None),
                                                ("遗物账本", mods is not None or not names)) if not valid]
         if missing:
@@ -2778,7 +2919,7 @@ class Walk:
             baseline = []
         borrowed = frozenset(u.name for u in units if u.unlisted and u.name in names)
         evidence = policy.evidence_key(self.advisor, names)
-        key = journey_combined.fingerprint((self.battles, self.attempt, self.area, stage, names, sorted(borrowed), baseline, mods, evidence))
+        key = journey_combined.fingerprint((self.battles, self.attempt, self.area, stage, count, names, sorted(borrowed), baseline, mods, evidence))
         if resume := self._relay_resume:
             self._relay_resume = None
             if resume.get("combined_job", (None,))[0] == key:
@@ -2799,21 +2940,16 @@ class Walk:
                 self._relay_skip(joint, str(exc), stage=stage)
                 return RelayStatus.INPUTS
             can_judge = opening.stage is not None and not opening.state.get("partial_inputs")
-            if self.mzq_relay_required and not self.attempt and not can_judge:
-                self._relay_skip(joint, "缺少已核对的 MZQ 接力输入")
-                return RelayStatus.INPUTS
-            if count == 2 and judge and can_judge:
-                future = policy.nominate(opening)
-            elif count == 2:
-                future = policy.nominate_relay(opening, team_count=count)
-            else:
-                future = policy.nominate_relay(opening)
+            if not can_judge and (judge or self.mzq_relay_required):
+                reason = "任务未唯一确认" if opening.stage is None else self._partial_review_reason(mods, opening)
+                self._relay_skip(joint, reason)
+            failed = self._failed_signatures(relay=True)
+            future = policy.nominate_relay(opening, team_count=count, **({"failed": failed} if failed else {}))
             saved = joint["combined_job"] = key, opening, future
         _, opening, result = saved
         if result is None:
             return RelayStatus.INPUTS
         judge = judge and opening.stage is not None and not opening.state.get("partial_inputs")
-        paired_opener = count == 2 and judge
         if not result.done():
             return RelayStatus.PENDING
         if judge and self.attempt:
@@ -2829,22 +2965,21 @@ class Walk:
             except AD.Incomparable as exc:
                 judge = False
                 self._relay_skip(joint, str(exc), stage=stage)
-        selected = None
-        if judge and not result.cancelled():
-            error = result.exception()
-            answer = result.result() if error is None else None
-            if answer is None:
-                answer = dict(teams=None, source="rules", candidates=0, simulations=0,
-                              errors={"l1l2": str(error)})
-
+        if result.cancelled() or result.exception() is not None:
+            self._relay_skip(joint, "L1/L2 提名取消" if result.cancelled() else str(result.exception()))
+            return RelayStatus.INPUTS
+        answer = result.result()
+        if not answer or not answer.get("teams") or answer.get("source") != "l1l2":
+            self._relay_skip(joint, "L1/L2 无可用接力方案")
+            return RelayStatus.INPUTS
+        selected = answer
+        if judge:
             def alternatives(eligible, _proposed):
                 actors = {opening.names[uid]: (uid, label) for uid, label in opening.state["roster"]}
-                if count == 2 and not self.attempt:
-                    yield from self._paired_relay_proposals(joint, opening, eligible, answer)
                 if baseline and members <= eligible:
                     yield "rules", (baseline, [[actors[name] for name in team] for team in baseline])
-                if count == 2 and self.attempt:
-                    yield from self._paired_relay_proposals(joint, opening, eligible, answer)
+                if count == 2:
+                    yield from self._rule_pair_proposals(joint, opening, eligible)
                 if count == 3:
                     for proposal in self._verified_relay_proposals(joint, opening, eligible):
                         yield "rules", proposal
@@ -2854,34 +2989,19 @@ class Walk:
                     joint, key, opening, answer, relay_teams=count, alternatives=alternatives,
                 )
             except NoMZQWin as exc:
-                if self.attempt:
-                    self._relay_skip(joint, str(exc), stage=stage)
-                    return RelayStatus.INPUTS
-                self._recover_mzq_relay(str(exc))
-                return RelayStatus.RECOVERING
+                if not self.attempt:
+                    self._recover_mzq_relay(str(exc), roster_size=len(set(opening.names.values())))
+                    return RelayStatus.RECOVERING
+                self._relay_skip(joint, str(exc), stage=stage)
+                waiting, selected = False, answer
             if waiting:
                 return RelayStatus.PENDING
         try:
-            selected = selected if selected is not None else result.result()
-            if selected.get("judge") != "mzq" and (self.attempt or paired_opener or not selected.get("teams")):
-                if paired_opener:
-                    if self.attempt and not judge:
-                        self._combined_battle_proposals({"n": self.battles + 1, "attempt": self.attempt,
-                                                         "phase": "opener"}, opening, selected, relay=False)
-                    proposals = self._paired_relay_proposals(joint, opening, set(names), selected)
-                else:
-                    proposals = self._retry_proposals(opening, selected, relay=True).items()
-                failed = self._failed_signatures(relay=True)
-                for source, (teams, formation) in proposals:
-                    if self._proposal_signature(teams, True) not in failed:
-                        selected = dict(selected, source=source, teams=formation)
-                        break
-                else:
-                    if baseline and self._proposal_signature(baseline, True) not in failed:
-                        actors = {opening.names[uid]: (uid, label) for uid, label in opening.state["roster"]}
-                        selected = dict(selected, source="rules", teams=[[actors[name] for name in team] for team in baseline])
-                    else:
-                        return RelayStatus.INPUTS
+            if self.attempt and selected.get("judge") != "mzq":
+                proposals = self._retry_proposals(opening, selected, relay=True)
+                if not proposals:
+                    raise journey_combined.Unavailable("L1/L2 接力方案均已实战失败")
+                selected = dict(selected, teams=next(iter(proposals.values()))[1])
             if selected.get("teams") is None:
                 raise journey_combined.Unavailable("L1/L2 无可用接力方案")
             ordered = [[opening.names[str(uid)] for uid, _ in team] for team in selected["teams"]]
@@ -2893,17 +3013,18 @@ class Walk:
             joint["combined_job"] = key, None, None
             self._relay_skip(joint, str(exc), stage=stage)
             return RelayStatus.INPUTS
-        joint.update(plans=plans, combined_relay=True, team_count=count, paired_opener=paired_opener,
+        joint.update(plans=plans, combined_relay=True, team_count=count,
                      team_source=selected.get("source") or "offline", team_judge=selected.get("judge"))
         quest = opening.state.get("quest_id")
         self.r.log.event("combined_relay_plan", n=self.battles + 1, quest=quest, teams=ordered, original=baseline,
+                          alpha_snapshot_id=opening.state.get("alpha_snapshot_id"),
                          opening=key, attempt=self.attempt,
                          source=selected.get("source"), judge=selected.get("judge"),
                          proposal_errors=selected.get("errors"),
                           candidates=selected.get("candidates"), model_mzq_requests=0,
                           possible_tasks=opening.state.get("road_quests"),
                           partial_inputs=opening.state.get("partial_inputs", False),
-                          team_sources=[selected.get("source"), "rules"] if paired_opener else None)
+                          team_sources=[joint["team_source"]] * count)
         return RelayStatus.READY
 
     def _relay_skip(self, joint, reason, **context):
@@ -3108,6 +3229,10 @@ class Walk:
             if relay is RelayStatus.RECOVERING:
                 return
             combined_relay = relay is RelayStatus.READY
+            if self._multi_boss() and self.combined_policy is not None and not combined_relay:
+                reason = (joint or {}).get("combined_skip_reason", "未获得完整的 L1/L2 接力方案")
+                self._retry_model_scan(reason, relay=True)
+                return
             if self.mzq_relay_required and not self.attempt and not combined_relay:
                 reason = (joint or {}).get("combined_skip_reason", "未能建立完整的接力编队输入")
                 r.log.event("combined_relay_inputs_missing", n=self.battles + 1, teams=self._boss_teams(),
@@ -3163,20 +3288,27 @@ class Walk:
             if waiting:
                 r.pause(0.25 if getattr(self, "_waiting_combined_review", False) else 0.06)
                 return
+            if self.combined_policy is not None:
+                decision = joint if combined_relay else tb
+                if combined is None or (decision.get("team_source") != "l1l2"
+                                        and decision.get("team_judge") != "mzq"):
+                    self._retry_model_scan("没有经模型核对的可用阵容", relay=combined_relay)
+                    return
             est = None
             team_source, team_judge = "rules", None
             if combined is not None:
                 plan = combined
                 selection = joint if combined_relay else tb
                 team_source = selection.get("team_source", "offline")
-                if combined_relay and joint.get("paired_opener") and boss == 2:
-                    team_source = "rules"
                 team_judge = selection.get("team_judge")
-            elif getattr(self, "estimate", True) and (not protection_retry or is_boss):
+            elif self._mzq_enabled() and (not protection_retry or is_boss):
                 est = self._estimate(units, plan, tweak2, side, lost=lost, targets=targets, accept=accept)
             if self.attempt and not self._multi_boss():
                 failed = self._failed_signatures(relay=False)
                 if all(u.name for u in plan.team) and self._proposal_signature([u.name for u in plan.team], False) in failed:
+                    if self.combined_policy is not None:
+                        self._retry_model_scan("阵容与实战败队重复", relay=False)
+                        return
                     old = {frozenset(row[0]) for row in failed}
                     alternative = ST.choose_team(units, self.battle_kind, self.weak, self.attempt, exclude_teams=old,
                                                  tweak=tweak2, side=side, targets=targets, profile=profile)
@@ -3208,6 +3340,7 @@ class Walk:
                 r.log.event("estimate", n=self.battles + 1, battle=self.battle_kind, enemy=self.enemy, attempt=self.attempt,
                             team_no=boss or 1, rule=rule_names, **est["event"])
             tb["plan"] = plan
+            tb["model_checked"] = combined is not None and (team_source == "l1l2" or team_judge == "mzq")
             if not tb.get("named_direct") and joint is None and (combined is not None or team_judge == "mzq"):
                 tb["verify_members"] = True
             if named == "named-roster":
@@ -3469,6 +3602,9 @@ class Walk:
             tb["phase"] = "done"
 
         # ---- 队伍定了：自动装备，然后开打（首领战是翻到下一队） ----
+        if fill and self.combined_policy is not None and not tb.get("model_checked"):
+            self._retry_model_scan("当前队伍缺少 L1/L2 提名记录", relay=is_boss)
+            return
         if tb.get("named_direct"):
             actual = self._road_members(members, tb["by_name"])
             if actual is None or set(actual) != {u.name for u in tb["plan"].team}:
@@ -3657,7 +3793,7 @@ class Walk:
             self.tweak = dict(self.unseen_group)
             self.targets = self.tweak.get("targets") or self.targets
             r.log.shot(s.img, "enemy_lineup")
-            r.log.say(f"      这一场（{kind}）未确认具体敌阵。规则兜底偏向范围输出。已保存敌阵画面。")
+            r.log.say(f"      这一场（{kind}）未确认具体敌阵。规则对照候选偏向范围输出，仍由 L1/L2 提名。已保存敌阵画面。")
         else:
             r.log.shot(s.img, "enemy_lineup")
             r.log.say(f"      这一场（{kind}）未确认具体敌阵。已保存敌阵画面。")
@@ -3672,15 +3808,19 @@ class Walk:
         self.r.log.say(f"      {reason}，撤退重开。")
         self.r.log.event("combined_retreat", n=self.battles + 1, area=self.area, battle=self.battle_kind, reason=reason)
 
+    def _can_escalate_relay(self, names):
+        return (self.battle_kind == "boss" and self.area in (3, 5) and len(set(names)) >= 10
+                and (self.area == 5 or not self.reroll["boss3_single"]))
+
     def _recover_mzq_lineup(self, reason, names):
-        if (self.battle_kind == "boss" and self.area in (3, 5) and len(names) >= 10
-                and (self.area == 5 or not self.reroll["boss3_single"])):
+        if self._can_escalate_relay(names):
             self._switch_mzq_relay(2, reason)
         else:
             self._restart_after_mzq(reason)
 
-    def _recover_mzq_relay(self, reason):
-        if self._boss_teams() == 2 and (self.hud.get("chars") or 0) >= 15:
+    def _recover_mzq_relay(self, reason, *, roster_size=None):
+        available = roster_size if roster_size is not None else self.hud.get("chars")
+        if self._boss_teams() == 2 and (available or 0) >= 15:
             self._switch_mzq_relay(3, reason)
         else:
             self._restart_after_mzq(reason)
@@ -3723,6 +3863,9 @@ class Walk:
         try:
             if "rf_probe" not in state:
                 state["rf_probe"] = self.advisor.probe_missing_rf(teams, opening.stage, opening.mods, relay=relay)
+                if state["rf_probe"] is not None:
+                    state["rf_started"] = time.monotonic()
+                    state["until"] = max(state.get("until", 0), state["rf_started"] + MZQ_DECISION_TIMEOUT)
             job = state["rf_probe"]
             if job is None:
                 state.pop("rf_probe")
@@ -3731,6 +3874,10 @@ class Walk:
                 return None
             state.pop("rf_probe")
             verdicts = job.result()
+        except AD.mzq_service.RFProbeTimeout as exc:
+            self.r.log.event("combined_rf_probe_skip", reason=str(exc), relay=relay, status="timeout",
+                             elapsed=round(time.monotonic() - state["rf_started"], 2))
+            raise
         except Exception as exc:
             self.r.log.event("combined_rf_probe_skip", reason=str(exc), relay=relay)
             raise AD.Incomparable(f"MZQ 动作对照失败：{exc}") from exc
@@ -3746,6 +3893,15 @@ class Walk:
         if policy is None or self._multi_boss():
             return False, None
         stage = self._combined_stage(policy)
+        task_area = self.area
+        # V5.3 同规模普通敌阵在三区至五区的怪物组合一致。实机后两区也会显示 Lv.380。
+        # 只借用同等级的整组候选，绝不把它当作已确认的任务。
+        if (stage is None and self.battle_kind == "normal" and self.area in (4, 5)
+                and getattr(self, "road_enemy_count", None) in (3, 4, 5)
+                and 2 <= len(self.enemy_levels) <= self.road_enemy_count and set(self.enemy_levels) == {380}):
+            candidates = policy.road_tasks(3, self.road_enemy_count, self.enemy_levels)
+            if len(candidates) > 1:
+                task_area, stage = 3, candidates
         names, mods = self._combined_inputs(units)
         if stage is None or mods is None or self.advisor is None:
             if not tb.get("combined_missing"):
@@ -3756,7 +3912,8 @@ class Walk:
                 reason = "开战输入尚未确认。" + "、".join(missing)
                 self.r.log.say(f"      L1/L2 与 MZQ 跳过。{reason}。")
                 self.r.log.event("combined_skip", n=self.battles + 1, area=self.area, stage=stage,
-                                 reason=reason)
+                                 reason=reason, enemy_levels=self.enemy_levels,
+                                 enemy_count=getattr(self, "road_enemy_count", None), battle=self.battle_kind)
                 tb["combined_missing"] = True
             return False, None
         borrowed = frozenset(u.name for u in units if u.unlisted and u.name in names)
@@ -3768,7 +3925,7 @@ class Walk:
             if (self.took_over and self.battle_kind == "extreme"
                     and not isinstance(stage, tuple) and "verified_relics" in mods
                     and not mods.get("offline_partial_roster")
-                    and getattr(self, "estimate", True)):
+                    and self._mzq_enabled()):
                 until = tb.setdefault("combined_eligibility_until", time.monotonic() + MZQ_DECISION_TIMEOUT)
                 try:
                     startup = AD.mzq_service.prewarm()
@@ -3783,12 +3940,15 @@ class Walk:
                         self.r.log.say(f"      {len(excluded)} 名角色暂无法用 MZQ 核验，L1/L2 从其余 {len(valid)} 人中选队。")
                         self.r.log.event("combined_nomination_eligible", n=self.battles + 1, stage=stage, excluded=excluded)
                 except (AD.Incomparable, AD.mzq_service.MzqError, OSError, MZQInputError) as exc:
-                    self._halt_on_mzq_service_error(exc)
+                    self._pause_mzq_on_error(exc)
                     self.r.log.event("combined_nomination_eligible_skip", n=self.battles + 1, stage=stage, reason=str(exc))
             if saved is not None and saved[2] is not None:
                 saved[2].cancel()
             try:
-                opening = policy.capture(self.advisor, names, borrowed, stage, self.battle_kind, self.area, mods)
+                opening = policy.capture(self.advisor, names, borrowed, stage, self.battle_kind, task_area, mods)
+                if task_area != self.area:
+                    opening.state.update(partial_inputs=True, proxy_area=task_area)
+                    self.r.log.say(f"      {self.area} 区普通战显示 Lv.380，借用三区同规模敌阵离线估算。")
                 if self.battle_kind in ("extreme", "boss"):
                     opening = self._allow_unnamed_bench_review(opening, names, mods)
             except journey_combined.Unavailable as exc:
@@ -3796,59 +3956,63 @@ class Walk:
                 self.r.log.say(f"      L1/L2 跳过。{exc}。")
                 tb["combined"] = key, None, None
                 return False, None
+            excluded = sorted(set(names) - set(opening.names.values()))
+            panels = opening.state.get("l1_state", {}).get("panel_sources", {})
+            if excluded or panels.get("unavailable"):
+                self.r.log.event("combined_roster_excluded", n=self.battles + 1,
+                                 unmapped=excluded, missing_panels=panels.get("unavailable", []))
             future = policy.nominate(opening) if eligible is None else policy.nominate(opening, eligible=eligible)
             tb["combined"] = saved = key, opening, future
         _, opening, result = saved
         if result is None:
             return False, None
         judge = (opening.stage is not None and not opening.state.get("partial_inputs")
-                 and getattr(self, "estimate", True))
+                 and self._mzq_enabled())
         if not result.done():
             return True, None
-        if not judge and opening.stage is None and getattr(self, "estimate", True) and tb.get("combined_review_key") != key:
-            self.r.log.say("      任务未唯一确认，按候选敌阵离线选队。")
-            self.r.log.event("combined_review_skip", n=self.battles + 1, area=self.area, reason="任务未唯一确认")
+        if not judge and self._mzq_enabled() and tb.get("combined_review_key") != key:
+            reason = "任务未唯一确认" if opening.stage is None else self._partial_review_reason(mods, opening)
+            self.r.log.say(f"      MZQ 跳过。{reason}，离线选队。")
+            self.r.log.event("combined_review_skip", n=self.battles + 1, area=self.area, reason=reason)
             tb["combined_review_key"] = key
-        if judge and not result.cancelled():
+        if result.cancelled() or result.exception() is not None:
+            reason = "L1/L2 提名取消" if result.cancelled() else str(result.exception())
+            self.r.log.event("combined_skip", n=self.battles + 1, area=self.area, stage=stage, reason=reason)
+            return False, None
+        answer = result.result()
+        if not answer or not answer.get("team") or answer.get("source") != "l1l2":
+            return False, None
+        if self.attempt and not self._retry_proposals(opening, answer, relay=False, log=False):
+            waiting, source, formation = self._combined_offline_retry(tb, key, opening)
+            if waiting or not formation:
+                return waiting, None
+            answer = dict(answer, team=formation, source=source)
+            if source != "l1l2" or not self._retry_proposals(opening, answer, relay=False, log=False):
+                return False, None
+        if judge:
             def alternatives(eligible, proposed):
                 baseline = {u.name for u in rule.team}
                 for proposal in self._replacement_lineups(opening, units, rule, tweak, targets, side, eligible, proposed):
                     yield ("rules" if self.attempt and set(proposal[0]) == baseline else "replacement"), proposal
 
-            error = result.exception()
-            answer = result.result() if error is None else dict(team=None, source="rules", simulations=0,
-                                                                errors={"l1l2": str(error)})
             supplement = self.battle_kind in ("boss", "extreme") and len(opening.names) > 5
             try:
                 waiting, picked = self._combined_mzq_choice(tb, key, opening, answer, alternatives=alternatives,
                                                             supplement=supplement)
             except NoMZQWin as exc:
-                if self.attempt:
-                    self.r.log.say(f"      第 {self.attempt} 次重打。{exc}，改用未试过的规则阵容。")
-                    return False, None
-                self._recover_mzq_lineup(str(exc), names)
-                return True, None
+                if not self.attempt:
+                    self._recover_mzq_lineup(str(exc), names)
+                    return True, None
+                self.r.log.say(f"      第 {self.attempt} 次重打。{exc}，保留未实战过的模型候选。")
+                waiting, picked = False, answer
             if waiting:
                 return True, None
         else:
-            picked = None
+            picked = answer
         try:
-            picked = picked if picked is not None else result.result()
-            if self.attempt and picked.get("judge") != "mzq":
-                proposals = self._retry_proposals(opening, picked, relay=False, log=not judge)
-                if proposals:
-                    source, (_, formation) = next(iter(proposals.items()))
-                elif not judge and len(opening.names) > 5:
-                    waiting, source, formation = self._combined_offline_retry(tb, key, opening)
-                    if waiting:
-                        return True, None
-                    if formation is None:
-                        return False, None
-                else:
-                    return False, None
-                picked = dict(picked, source=source, team=formation)
             if picked["team"] is None:
-                raise journey_combined.Unavailable("L1/L2 无可用阵容")
+                reason = (picked.get("errors") or {}).get("l1l2") or opening.state.get("l1_unavailable")
+                raise journey_combined.Unavailable(reason or "L1/L2 无可用阵容")
             mapped = {u.name: u for u in units}
             team = [mapped[opening.names[str(uid)]] for uid, _ in picked["team"]]
             if len(team) != min(5, len(units)) or len({u.name for u in team}) != len(team) or picked["simulations"] != 0:
@@ -3862,10 +4026,12 @@ class Walk:
         quest = opening.state.get("quest_id")
         tb.update(team_source=picked.get("source") or "offline", team_judge=picked.get("judge"))
         self.r.log.event("combined_plan", n=self.battles + 1, area=self.area, quest=quest,
+                         alpha_snapshot_id=opening.state.get("alpha_snapshot_id"),
                          team=requested, opening=key, attempt=self.attempt,
                          source=picked.get("source"), judge=picked.get("judge"),
                          proposal_errors=picked.get("errors"), l1_win=picked.get("win"), l1_seconds=picked.get("seconds"),
                          possible_tasks=opening.state.get("road_quests"),
+                         proxy_area=opening.state.get("proxy_area"), enemy_levels=self.enemy_levels,
                          partial_inputs=opening.state.get("partial_inputs", False), model_mzq_requests=0)
         return False, plan
 
@@ -3903,6 +4069,9 @@ class Walk:
         if formation := answer.get(slot):
             source = answer.get("source") or "l1l2"
             proposals[source] = ([names(row) for row in formation] if relay else names(formation), formation)
+            if relay and source == "l1l2":
+                for index, pair in enumerate(answer.get("relay_reserves", ()), 2):
+                    proposals[f"l1l2_{index}"] = ([names(row) for row in pair], pair)
         if log:
             self.r.log.event("combined_battle_proposals", **context,
                              l1l2=proposals.get("l1l2", (None,))[0],
@@ -4112,6 +4281,7 @@ class Walk:
             try:
                 ranked = future.result()
             except Exception as exc:
+                review["reserve_error"] = str(exc)
                 self.r.log.event("combined_reserve_skip", **context, source=source, reason=str(exc))
                 continue
             add(source, (([opening.names[str(uid)] for uid, _ in formation], formation) for formation in ranked))
@@ -4120,6 +4290,8 @@ class Walk:
         return proposals
 
     def _extreme_mzq_fallback(self, answer, context, failed):
+        # 都未通关时没有可比较的通关时间，优先从模型队里选。
+        failed = {k: v for k, v in failed.items() if k.partition("_")[0] == "l1l2"} or failed
         use_hp = all(result.enemy_remaining_hp is not None for _, result in failed.values())
 
         def rank(entry):
@@ -4149,11 +4321,7 @@ class Walk:
             context["team_count"] = relay_teams
         review = store.get("combined_judge")
         if review is None or review["key"] != key:
-            if relay_teams == 2:
-                self._combined_battle_proposals(dict(context, phase="opener"), opening, answer, relay=False)
-                proposals = {}
-            else:
-                proposals = self._combined_battle_proposals(context, opening, answer, relay=relay)
+            proposals = self._combined_battle_proposals(context, opening, answer, relay=relay)
             # Keep model priority when the winning times are identical.
             preferred = answer["source"]
             proposals = dict(sorted(proposals.items(), key=lambda entry: entry[0] != preferred))
@@ -4164,6 +4332,8 @@ class Walk:
                 if signature not in seen:
                     seen.add(signature)
                     distinct[model] = names, formation
+            if not any(model.partition("_")[0] == "l1l2" for model in distinct):
+                return False, answer
             timeout = MZQ_RELAY_DECISION_TIMEOUT if relay else MZQ_DECISION_TIMEOUT
             review = store["combined_judge"] = dict(key=key, until=time.monotonic() + timeout,
                                                     proposals=distinct, job=None)
@@ -4208,17 +4378,39 @@ class Walk:
                     if win:
                         winners.append((frames, model))
                 chosen = min(winners, key=lambda winner: (
-                    winner[0], winner[1].partition("_")[0] != answer["source"],
+                    winner[0], winner[1].partition("_")[0] != "l1l2",
                 ))[1] if winners else None
                 source = chosen.partition("_")[0] if chosen else None
+                # 没有模型对照不能证明规则更快，也不能判定所有候选均失败。
+                untested = [key for key in review["proposals"]
+                            if key.partition("_")[0] == "l1l2" and key not in tested]
+                if untested and not any(key.partition("_")[0] == "l1l2" for _, key in winners):
+                    reason = "模型候选未完成试打，保留未经裁决的 L1/L2 阵容"
+                    self.r.log.say(f"      {reason}。")
+                    self.r.log.event(f"{event}_skip", **context, reason=reason, status="incomparable",
+                                     tested=tested, untested=untested, proposal_errors=review["blocked"])
+                    slot = "teams" if relay else "team"
+                    return False, dict(answer, source="l1l2", judge=None,
+                                       **{slot: review["proposals"][untested[0]][1]})
                 if lines:
                     title = f"{RELAY_COUNT_CN[relay_teams]}接力试打" if relay else "试打"
                     self.r.log.say(f"      MZQ {title}。" + "，".join(lines) + "。")
+                model_frames = min((frames for frames, key in winners if key.partition("_")[0] == "l1l2"),
+                                   default=None)
+                if chosen and source != "l1l2" and model_frames is not None:
+                    delta = model_frames - min(frames for frames, _ in winners)
+                    self.r.log.say(f"      规则方案比最快 L1/L2 方案快 {delta / AD.BATTLE_FPS:.2f} 秒，采用规则方案。")
                 self.r.log.event(event, **context, tested=tested,
                                  evidence=outcomes if relay else [AD.brief(row) for row in outcomes],
                                  proposal_errors=review["blocked"], estimated_panels=review["estimated"],
                                  verified_preference=chosen, veto=source != answer["source"])
                 if chosen is None:
+                    if "previous" in review:
+                        review["supplement_losses"] = set(tested)
+                    if relay and len(tested) < 3 and (relay_teams == 3 or len(set(opening.names.values())) < 15):
+                        raise AD.Incomparable("可试打接力方案不足三套，不能据此撤退")
+                    if "reserve_error" in review:
+                        raise AD.Incomparable("补试候选生成失败，无法确认全部战败：" + review["reserve_error"])
                     if review["blocked"]:
                         raise AD.Incomparable("部分候选开战输入不可比，无法确认本批阵容均战败")
                     if not relay:
@@ -4242,6 +4434,9 @@ class Walk:
                         return pending()
                     if not relay and self.battle_kind == "extreme":
                         return self._extreme_mzq_fallback(answer, context, review.get("previous", {}) | failed)
+                    if (not relay and len(review.get("previous", {})) + len(tested) < 3
+                            and not self._can_escalate_relay(opening.names.values())):
+                        raise AD.Incomparable("可试打单队不足三套，不能据此撤退")
                     stage_label = f"{RELAY_COUNT_CN[relay_teams]}接力" if relay else "单队试打"
                     raise NoMZQWin(f"MZQ {stage_label}未通关")
                 slot = "teams" if relay else "team"
@@ -4255,8 +4450,12 @@ class Walk:
                     review["proposals"] = self._single_supplement_proposals(opening, review, alternatives, context)
                     review.pop("reserve")
                     if not review["proposals"]:
+                        if "reserve_error" in review:
+                            raise AD.Incomparable("补试候选生成失败：" + review["reserve_error"])
                         if self.battle_kind == "extreme":
                             return self._extreme_mzq_fallback(answer, context, review["previous"])
+                        if len(review["previous"]) < 3 and not self._can_escalate_relay(opening.names.values()):
+                            raise AD.Incomparable("单队补试没有可用候选，不能据此撤退")
                         raise NoMZQWin("MZQ 单队试打未通关")
                 if "previous" in review:
                     limit = review.setdefault("limit", len(review["proposals"]))
@@ -4281,15 +4480,17 @@ class Walk:
                     if review["rf_rejected"]:
                         if self.battle_kind == "extreme" and review.get("previous"):
                             return self._extreme_mzq_fallback(answer, context, review["previous"])
-                        raise NoMZQWin("排除未通过动作对照的角色后，没有可试打阵容")
+                        raise AD.Incomparable("排除未通过动作对照的角色后，没有可试打阵容")
                     raise AD.Incomparable("；".join(f"{model}：{reason}" for model, reason in blocked.items())
                                           or "没有可试打的离线提案")
+                if not review.get("previous") and not any(k.partition("_")[0] == "l1l2" for k in tested):
+                    raise AD.Incomparable("没有可试打的 L1/L2 对照，跳过单独试打规则队")
                 review.update(prepared=prepared, tested=tested, blocked=blocked, estimated=estimated)
             options = {"team_count": relay_teams} if relay else {}
             try:
                 job = self.combined_policy.review.submit_job(("battle-decision", key), review["prepared"], relay=relay, **options)
             except Exception as exc:
-                raise AD.Incomparable(f"MZQ 试打提交失败：{exc}") from exc
+                raise AD.ReviewServiceError(f"MZQ 试打提交失败：{exc}") from exc
             if job is not None:
                 review["job"] = job
                 review["until"] = time.monotonic() + (MZQ_RELAY_DECISION_TIMEOUT if relay else MZQ_DECISION_TIMEOUT)
@@ -4303,7 +4504,7 @@ class Walk:
                         roster = " → ".join("、".join(team) for team in teams)
                         label = self._mzq_proposal_label(model)
                         if relay_teams == 2:
-                            label += "（首队来源，二队按剩余角色选）"
+                            label += "（完整双队）"
                         self.r.log.say(f"      MZQ 候选 {label}。{roster}。")
                 self.r.log.event(f"{event}_queued", **context, queued=True, tested=review["tested"])
                 self.r.log.event("combined_review_inputs", **context,
@@ -4319,21 +4520,43 @@ class Walk:
             elif isinstance(exc, (AD.mzq_service.MzqError, OSError)):
                 status = "service_error"
             self.r.log.event(f"{event}_skip", **context, reason=str(exc), status=status)
-            self._halt_on_mzq_service_error(exc)
-            formation = answer.get("teams" if relay else "team") or []
-            if any(opening.names.get(str(uid)) in review.get("rf_rejected", ())
-                   for team in (formation if relay else [formation]) for uid, _ in team):
-                raise NoMZQWin("离线首选含未通过动作对照的角色") from exc
-            self.r.log.say(f"      MZQ {'接力' if relay else '单队'}未能裁决。{exc}。")
+            if isinstance(exc, AD.mzq_service.RFProbeTimeout):
+                self.r.log.say(f"      {exc}。本场转离线选队，后续战斗重新核验。")
+            else:
+                self._pause_mzq_on_error(exc)
+                if self._mzq_enabled():
+                    self.r.log.say(f"      MZQ {'接力' if relay else '单队'}未能裁决。{exc}。")
+            if not relay and review.get("previous"):
+                # 补试候选已排除首批败阵和实战败阵。缺少结算时优先用尚未判负的队。
+                for model, (names, candidate) in review["proposals"].items():
+                    if model in review.get("supplement_losses", ()) or model.partition("_")[0] != "l1l2":
+                        continue
+                    self.r.log.say(f"      补试未完成，改派{self._mzq_proposal_label(model)}实战，未经 MZQ 裁决。")
+                    self.r.log.event("combined_offline_fallback", **context, model=model, teams=names)
+                    return False, dict(answer, source=model.partition("_")[0], judge=None, team=candidate)
+                if self.battle_kind == "extreme":
+                    return self._extreme_mzq_fallback(answer, context, review["previous"])
+                return False, answer
+            # 动作验证只约束模拟。没有有效对照时，保留模型原案。
+            if answer.get("source") == "l1l2":
+                self.r.log.event("combined_offline_fallback", **context, model="l1l2",
+                                 reason=str(exc))
             return False, answer
 
-    def _halt_on_mzq_service_error(self, error):
-        if self.advisor is None or not getattr(self, "estimate", True):
+    def _mzq_enabled(self):
+        return getattr(self, "estimate", True) and not getattr(self, "_mzq_paused", False)
+
+    def _pause_mzq_on_error(self, error):
+        # 只隔离当前格的服务故障，不改变模拟开关、失败记录或撤退状态。
+        if self.advisor is None or not self._mzq_enabled():
             return
         cause = error
         while cause is not None:
             if isinstance(cause, (AD.ReviewServiceError, AD.mzq_service.MzqError, OSError)):
-                raise Halt(f"MZQ 服务不可用，已停止行程：{error}") from error
+                self._mzq_paused = True
+                self.r.log.event("mzq_paused", area=self.area, battle=self.battle_kind, reason=str(error))
+                self.r.log.say(f"      MZQ 本格暂停，继续离线决策，下一格重试。{error}")
+                return
             cause = cause.__cause__
 
     def _poll_combined_review(self):
@@ -4376,7 +4599,7 @@ class Walk:
     def _estimate(self, units: list[ST.Unit], plan: ST.TeamPlan, tweak: dict[str, Any],
                   side: str | None, *, lost=(), targets=None, accept=None) -> dict[str, Any] | None:
         """Compare one batch of tag-ranked, tactically eligible lineups."""
-        if (self.advisor is None or not getattr(self, "estimate", True) or self.battle_kind not in ("extreme", "boss")
+        if (self.advisor is None or not self._mzq_enabled() or self.battle_kind not in ("extreme", "boss")
                 or tweak.get("no_est")):
             return None
         stage = self._battle_stage(self._learning_enemy())
@@ -4426,7 +4649,7 @@ class Walk:
         try:
             chosen, reason, results, replays = self.advisor.compare(lineups, stage, mods, diagnostics=diagnostics)
         except (RuntimeError, AD.mzq_service.MzqError, OSError, MZQInputError) as exc:
-            self._halt_on_mzq_service_error(exc)
+            self._pause_mzq_on_error(exc)
             self.r.log.event("estimate_fallback", backend="mzq", stage=stage, teams=lineups, reason=str(exc))
             self.r.log.say(f"      MZQ 规则阵容试打跳过。{exc}。")
             return None
@@ -4665,6 +4888,19 @@ class Walk:
             return replace(opening, state=dict(opening.state, partial_inputs=False))
         return opening
 
+    def _partial_review_reason(self, mods, opening):
+        missing = []
+        if "offline_relics" in mods:
+            hud = journey_inputs.reward_hud(self)
+            missing.append("金币未读到" if hud.get("coins") is None else "遗物未核对")
+        if mods.get("offline_partial_roster") or len(opening.names) != opening.state.get("owned_count"):
+            missing.append("角色池未核对")
+        if opening.state.get("l1_state", {}).get("panel_sources", {}).get("growth") == "reference":
+            missing.append("账号练度未核对")
+        if (mods.get("alpha_snapshot") or {}).get("status", "complete") != "complete":
+            missing.append("阿尔法强化未核对")
+        return "、".join(missing) or "开战输入不完整"
+
     def _combined_stage(self, policy):
         enemy = self._learning_enemy()
         stage = self._battle_stage(enemy)
@@ -4707,6 +4943,7 @@ class Walk:
             "area": self.area, "stage": self._battle_stage(enemy), "enemy": enemy,
             "enemy_levels": self.enemy_levels, "enemy_max_hp": self.enemy_max_hp,
             "road_lineup": getattr(self, "road_lineup", None) if self.battle_kind == "normal" else None,
+            "enemy_count": getattr(self, "road_enemy_count", None),
             "source": "joint-allocation" if joint else named_direct or "team-scan",
             "complete_roster": roster is not None, "roster_count": self.hud.get("chars"),
             "candidates": [{"name": u.name, "position": u.pos, "owned": self.chars.owns(u.name),
@@ -4740,6 +4977,10 @@ class Walk:
         growth_path = getattr(self.chars, "seed_path", None) or getattr(self.chars, "path", None)
         mods["knight"], mastery_slots = (knight.observed_settings(growth_path.with_name("account_growth.json"))
                                          if growth_path else (knight.settings(), {}))
+        if snapshot := getattr(self, "alpha_snapshot", None):
+            mods["alpha_snapshot"] = snapshot
+            mods["knight"] = dict(mods["knight"], alpha_tree_full=(
+                snapshot["status"] == "complete" and set(snapshot["active_ids"]) == alpha.node_ids()))
         if mastery_slots:
             mods["mastery_slots"] = mastery_slots
         mods["unlisted"] = sorted({name for name in names if self.chars.owns(name) is False})
@@ -4840,7 +5081,7 @@ class Walk:
         self.tag_attempts[row] = {
             "id": uuid4().hex, "scope": scope, "profiles": profiles, "names": names,
             "stage": stage,
-            "simulate": bool(self.estimate and stage and row == 1 and self.battle_kind in ("boss", "extreme")
+            "simulate": bool(self._mzq_enabled() and stage and row == 1 and self.battle_kind in ("boss", "extreme")
                              and not self.attempt and not self._multi_boss() and "verified_relics" in mods
                              and not (self.tweak or {}).get("no_est")),
             "mods": mods,
@@ -5104,12 +5345,12 @@ class Walk:
         sample["metadata"].pop("source", None)
         tag = sample["tag"]
         expected = {}
-        if sample.get("simulate") and self.advisor is not None and all(self.advisor.knows(n) for n in names):
+        if sample.get("simulate") and self._mzq_enabled() and self.advisor is not None and all(self.advisor.knows(n) for n in names):
             try:
                 expected = self.advisor.predict_shares(
                     names, sample["stage"], sample["mods"])
             except AD.Incomparable as exc:
-                self._halt_on_mzq_service_error(exc)
+                self._pause_mzq_on_error(exc)
                 self.r.log.event("tag_learning_error", operation="predict", team_no=row, error=str(exc))
         source = "simulation"
         if not expected:
@@ -5374,12 +5615,12 @@ class Walk:
         sample = self.tag_attempts.get(row, {})
         early = self._early_deaths(sample)
         stage = sample.get("stage")
-        if sample.get("simulate") and self.advisor is not None and len(names) == 5:
+        if sample.get("simulate") and self._mzq_enabled() and self.advisor is not None and len(names) == 5:
             try:
                 if names == sample.get("names"):
                     sim_share = self.advisor.predict_shares(names, stage, sample["mods"]) or None
             except AD.Incomparable as exc:
-                self._halt_on_mzq_service_error(exc)
+                self._pause_mzq_on_error(exc)
                 sim_share = None
         learned_enemy = self._learning_enemy()
         res = self.dmg.record([n or "?/?" for n in names], roles, damage, sim_share, battle=self.battle_kind,
@@ -5574,7 +5815,7 @@ class Walk:
             self.arriving = False
             r.log.say(f"      {self.why_retreat}：不打了，撤退重开。")
             r.log.event("gave_up_battle", battle=self.battle_kind, attempts=self.attempt)
-            self._tap_wait(s, self._defeat_box(s, "end"), "结束（不再打这一场）")
+            self._request_retreat(s, self._defeat_box(s, "end"), "结束（不再打这一场）")
 
     def _finish_defeat_report(self) -> None:
         if self.defeat_report:
@@ -5601,7 +5842,7 @@ class Walk:
         if self.retry_clear_tabs:
             self._clear_retry_team(s)
             return
-        if self.team_mode == "role":
+        if self.combined_policy is not None or self.team_mode == "role":
             self._on_team_role(s)
             return
         r = self.r
@@ -5723,20 +5964,21 @@ class Walk:
             result = None
             model_pick = None
             unavailable = "候选名单未读全"
-            if complete:
-                offers = dict(zip(names, zip(attrs, roles), strict=True))
+            offers = {name: (attr, role) for name, attr, role in zip(names, attrs, roles, strict=True)
+                      if name and names.count(name) == 1}
+            if complete or (self.combined_rewards_required and len(offers) >= 2):
                 preferred = tuple(sorted(set(self.last_team).intersection(self.run_units)))
                 waiting, result = self._combined_reward("recruit", names, preferred=preferred)
                 if waiting:
                     return
                 model_pick = result[0] if result else None
                 source = "combined" if result else "journey"
-                if result is None:
+                if result is not None:
+                    result = journey_inputs.resolve_recruit(self, names, offers, preferred, result)
+                elif complete:
                     journey = journey_inputs.value(self, offers)
                     result = journey_inputs.pick_recruit(self, journey, names, offers, preferred) if journey else None
-                else:
-                    result = journey_inputs.resolve_recruit(self, names, offers, preferred, result)
-                unavailable = "招募模型和行程估值均无可用提案"
+                    unavailable = "招募模型和行程估值均无可用提案"
             if result or self.combined_rewards_required:
                 combat_pick, combat = self._recruit_combat_candidate(names, roles, attrs)
                 if result:
@@ -5758,6 +6000,7 @@ class Walk:
                     reason = ("按当前练度和可组队的战斗潜力选人" if combat["candidates"][pick]["scores"] is not None
                               else "能力未核实，按识别与持有状态选人")
                     r.log.event("recruit_model_unavailable", area=self.area, col=self.col, options=names, reason=unavailable)
+                    r.log.say(f"      {unavailable}，按当前阵容的战斗潜力选人。")
                 decision_source = self._say_reward_pick("recruit", names, pick, details, model_pick=model_pick)
                 r.log.event("journey_decision", decision="recruit", options=names, pick=pick, method=source,
                             decision_source=decision_source, recruit_combat=combat, **details)
@@ -5871,7 +6114,7 @@ class Walk:
                     "road_tweak": road_tweak, "later_boss": later_boss,
                 } if independent_roster else {})
                 def simulate_offer(row, lineups):
-                    if (self.advisor is None or not self.estimate or not boss_enemy
+                    if (self.advisor is None or not self._mzq_enabled() or not boss_enemy
                             or count != 1 or len(boss_sides) > 1 or guide.get("no_est")):
                         return None
                     stage = self.advisor.stage(boss_enemy, 3 if boss_index == 0 else 5)
@@ -5884,7 +6127,7 @@ class Walk:
                         return [dict(win=result.win, seconds=result.time, deaths=None)
                                 for result in self.advisor.run_many(lineups, stage, mods)]
                     except AD.Incomparable as exc:
-                        self._halt_on_mzq_service_error(exc)
+                        self._pause_mzq_on_error(exc)
                         self.r.log.event("recruit_sim_error", enemy=boss_name, team=row["team"], error=str(exc))
                         return None
 
@@ -6179,7 +6422,8 @@ class Walk:
         assert sh is not None
         if not sh["closing"]:
             sh["closing"] = True
-            self.r.log.say(f"      这家商店：{self._shop_note(sh)}。（{why}）")
+            note = f"已核实消费 {sh['spent']:,} 金币，另有一笔购买结果未知" if sh.get("unresolved") else self._shop_note(sh)
+            self.r.log.say(f"      这家商店：{note}。（{why}）")
             done = {"area": self.area, "bought": [list(b) for b in sh["bought"]], "refreshes": sh["refreshes"], "spent": sh["spent"],
                     "coins": sh["coins"], "skipped": [list(k) for k in sh["skip"]], "why": why}
             self.shops.append(done)
@@ -6189,7 +6433,29 @@ class Walk:
     @staticmethod
     def _reset_shop_scan(sh: dict[str, Any]) -> None:
         sh.update(need_top=True, top_tries=0, bottom=False, drag_from=None, said=False,
-                  swipes=0, catalog=[], scanned=False, seek_down=False, hunt=0)
+                  swipes=0, catalog=[], scanned=False, seek_down=False, hunt=0, expected_shelf=None)
+
+    @staticmethod
+    def _remaining_shelf(sh, pend):
+        """普通店两排同屏。只记剩余商品及数量，不复用旧坐标或购买状态。"""
+        catalog = sh.get("catalog")
+        if (not sh.get("scanned") or not catalog or len(catalog) != 2 or pend.get("left") is None
+                or any(len(row) != SH.COLS for row in catalog)):
+            return None
+        remaining = Counter(tuple(item[:5]) for row in catalog for item in row if item[5] != "sold")
+        bought = tuple(pend["item"][:5])
+        if not remaining[bought]:
+            return None
+        remaining[bought] -= 1
+        return pend["left"], +remaining
+
+    @staticmethod
+    def _same_full_shelf(expected, view, items):
+        balance, remaining = expected
+        if (view.coins != balance or len(view.rows) != 2 or abs(view.rows[-1] - SH.ROW_BOTTOM) > 4
+                or len(items) != 2 * SH.COLS or not any(item[5] == "sold" for item in items)):
+            return False
+        return Counter(tuple(item[:5]) for item in items if item[5] != "sold") == remaining
 
     @staticmethod
     def _merge_shop_rows(catalog: list, view: SH.ShopView, items: list, previous_rows: list[int] | None) -> None:
@@ -6235,22 +6501,39 @@ class Walk:
         view = SH.read_shop(r.book, s.img)
         pend = sh["pending"]
         if pend is not None:
-            if pend.get("confirmed") and not pend.get("done") and view.coins is not None:
+            if pend.get("confirmed") and not pend.get("done"):
                 before = pend.get("coins")
-                if view.coins == pend.get("left") or (before is not None and view.coins == before - pend["item"][4]):
+                if view.coins is not None and (view.coins == pend.get("left") or
+                                               (before is not None and view.coins == before - pend["item"][4])):
                     pend["left"] = view.coins
                     self._record_shop_buy(sh, pend)
-                    sh["pending"] = None
+                    # 先扣款后回执时，保留这笔已记账的商品，等回执补识别遗物。
+                    pend["awaiting_relic"] = pend["item"][0] == "relic"
                     r.log.say(f"      商店金币已扣至 {view.coins:,}，已记下这笔购买。")
                     r.pause(0.4 * self.patience)     # 等货架重排或延迟的「购买完毕」对话框
                     return
+                # 确认与回执之间可能短暂出现旧货架，保留原订单，禁止再次点购买。
+                if time.monotonic() < pend["receipt_deadline"]:
+                    r.pause(0.25 * self.patience)
+                    return
+                sh["unresolved"] = True
+                sh["coins"] = None
+                r.log.event("shop_buy_unresolved", item=pend["item"], before=before,
+                            expected=pend.get("left"), observed=view.coins)
+                self._shop_close(s, "未收到购买回执，余额也未核实，停止购买以免重复扣款")
+                return
             if not pend.get("done"):                 # 点了「购买」却没买成（对话框没弹出来，或者取消了）
                 sh["misses"] += 1
-            sh["pending"] = None
+            if not pend.get("awaiting_relic"):
+                sh["pending"] = None
         sh["refresh_wait"] = False
         items = [it.as_list() for it in view.items]
         r.pause(0.25 * self.patience)                # 列表拖完会回弹、买完东西会重新排：隔一小会儿再看一眼，两眼一样才动手
-        again = SH.read_shop(r.book, r.look().img)
+        next_screen = r.look()
+        if pend and pend.get("awaiting_relic") and next_screen.page == "dlg_bought":
+            self._on_bought(next_screen)
+            return
+        again = SH.read_shop(r.book, next_screen.img)
         steady = again.rows == view.rows and [it.as_list() for it in again.items] == items
         if not steady or not view.rows or any(it.state == "unknown" or (it.state != "sold" and it.price is None) for it in view.items):
             sh["blur"] += 1                          # 还在动 / 商品还没显示全 / 有东西挡着：等一下再看
@@ -6261,9 +6544,15 @@ class Walk:
             self._shop_close(s, "商品看不清，不买了")
             return
         sh["blur"] = 0
+        sh["pending"] = None
         if view.coins is not None:
             sh["coins"] = view.coins
         at_top = len(view.rows) == 1 and abs(view.rows[0] - SH.ROW_TOP) <= 4
+        expected = sh.pop("expected_shelf", None)
+        if expected is not None and again.coins == view.coins and self._same_full_shelf(expected, view, items):
+            # 两次识别一致，直接用当前画面重建两排，沿用原有规划和金额确认。
+            sh["need_top"] = False
+            r.log.event("shop_scan_reused", area=self.area, coins=view.coins)
         if sh["need_top"]:
             if at_top:
                 sh["need_top"] = False
@@ -6369,6 +6658,7 @@ class Walk:
             what = pend["text"].rsplit(" ", 1)[0]
             if r.tap(s, BOX["buy.ok"], f"确认（花 {price:,} 阿尔法金币买 {what}，买完剩 {left:,}）") != "changed":
                 pend["confirmed"], pend["left"] = True, left
+                pend["receipt_deadline"] = time.monotonic() + 8.0
                 r.wait_leave(s.page)
             return
         pend["tries"] += 1
@@ -6384,6 +6674,7 @@ class Walk:
 
     def _record_shop_buy(self, sh: dict[str, Any], pend: dict[str, Any], receipt_img: np.ndarray | None = None) -> None:
         pend["done"] = True
+        sh["misses"] = 0
         kind, stars, series, role, price, _ = pend["item"]
         sh["bought"].append(pend["item"][:5])
         sh["spent"] += price
@@ -6395,13 +6686,17 @@ class Walk:
         elif kind == "random" and role:
             self.roster[role] = self.roster.get(role, 0) + 1
         self.r.log.event("shop_buy", item=pend["item"][:5], left=pend.get("left"), n=len(sh["bought"]))
-        self._reset_shop_scan(sh)                    # 售罄商品会排到最后，购买后重新扫全
+        expected = self._remaining_shelf(sh, pend)
+        self._reset_shop_scan(sh)
+        sh["expected_shelf"] = expected
 
     def _on_bought(self, s: Seen) -> None:
         sh = self.shop
         pend = sh["pending"] if sh else None
         if sh is not None and pend is not None and pend.get("confirmed") and not pend.get("done"):
             self._record_shop_buy(sh, pend, s.img)
+        elif pend and pend.pop("awaiting_relic", False):
+            self.relics.note("购买", s.img, series=CD.SERIES_CN.get(pend["item"][2]))
         self._tap_wait(s, BOX["bought.ok"], "确认（购买完毕）")
 
     def _on_refresh(self, s: Seen) -> None:
@@ -6566,6 +6861,8 @@ class Walk:
 
     # ---- 主循环 ----
     def run(self) -> dict[str, Any]:
+        if self.combined_rewards_required and (self.combined_policy is None or self.advisor is None):
+            raise Halt("L1/L2 或账号输入未加载，无法编队。请检查模型和数据文件。")
         t_start = time.time()
         if self.advisor is not None and self.estimate:
             started = None
@@ -6579,6 +6876,10 @@ class Walk:
             if started is not None:
                 elapsed = time.perf_counter() - started
                 self.r.log.say(f"      MZQ 自检通过（{elapsed:.1f} 秒）。")
+            relay_info = AD.mzq_service.relay_status()
+            self.r.log.event("mzq_relay_source", **relay_info)
+            if relay_info["readings"] is False:
+                self.r.log.say("      MZQ 自检未返回接力分槽，请检查是否安装了接力版。")
         try:
             return self._loop(t_start)
         except Hold as e:                            # 分数够了、等用户自己打最终首领：这一趟到此为止，游戏停在地图上
@@ -6602,8 +6903,14 @@ class Walk:
             self._poll_combined_review()
             page = s.page
             self._sync_hands(page)
+            if page not in ("dlg_end", "map", "defeat", "loading", "unknown"):
+                self._retreat_request = None
             self.relics.page(page)
             waiting = getattr(self, "_waiting_combined_review", False) or getattr(self, "_waiting_combined_reward", False)
+            if page == "dlg_shop" and self.shop:
+                order = self.shop.get("pending") or {}
+                waiting = waiting or (order.get("confirmed") and not order.get("done")
+                                      and time.monotonic() < order["receipt_deadline"])
             same = same + 1 if page == last and not waiting else 1
             self._waiting_combined_review = False
             self._waiting_combined_reward = False
@@ -6777,6 +7084,8 @@ class Walk:
             elif page == "dlg_damage_report" and RP.is_open(to_norm(s.img)):
                 self._tap_wait(s, RP.CONFIRM, "确认（关掉伤害报告）")
             elif page == "dlg_team" and self.seen_pick3:
+                if self.combined_policy is None or self.advisor is None:
+                    raise Halt("未加载 L1/L2 编队输入，保留本局。")
                 self._on_team(s)
             elif page == "dlg_sort" and self.seen_pick3:
                 self._on_sort(s)
@@ -6846,18 +7155,8 @@ class Walk:
                 self._tap_wait(s, RL.STATUS_CLOSE, "关闭现在的状况，回地图续打")
             elif page == "dlg_monster" and (self.seen_pick3 or self.opening_map):
                 self._on_monster(s)
-            elif page == "dlg_end" and (self.seen_pick3 or self.opening_map and self.want_retreat) and all(k in r.book.marks and r.book.has_mark(s.img, k) for k in ("end3_refund", "end3_retreat")):
-                # 首领战打输后点「结束」出来的那种：取消 / 撤退（无报酬）/ 返回（有报酬）。只点「撤退（无报酬）」——通行证退回；「返回（有报酬）」会结算，不碰
-                if r.tap(s, BOX["end3.retreat"], "撤退（无报酬）——不带报酬、退回通行证") != "changed":
-                    self.ended = True
-                r.wait_leave(page)
-            elif page == "dlg_end" and (self.seen_pick3 or self.opening_map and self.want_retreat):
-                if not r.book.has_mark(s.img, "end_refund"):
-                    r.log.shot(s.img, "end_without_refund", png=True)
-                    raise Halt("「结束确认」里没看到“将返还迷宫通行证”这行字，不点确认，停下")
-                if r.tap(s, BOX["end.ok"], "确认（撤退，退回通行证）") != "changed":
-                    self.ended = True
-                r.wait_leave(page)
+            elif page == "dlg_end":
+                self._confirm_retreat(s)
             elif page == "battle_ready" and self.resume and not self.departed:
                 # 勾了「接着打进行中的一局」，游戏停在这一局的战斗准备上：先回地图，从地图接手（这一格是什么战斗，回头走上去的时候再认）
                 self._tap_wait(s, BOX["ready.map"], "查看地图（接着打进行中的一局：先回地图）")

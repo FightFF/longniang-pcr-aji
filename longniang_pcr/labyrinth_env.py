@@ -38,7 +38,7 @@ ALPHA_FULL_STATS = {
     "crit": 5000, "mcrit": 5000, "cdmg": 50, "mcdmg": 50,
     "dealt_p": 15, "dealt_m": 15, "formation": 5000,
 }
-ALPHA_FULL_MASTERY = {"normal_attack": 50, "buff": 25, "debuff": 25, "heal": 25}
+ALPHA_FULL_MASTERY = {"normal_attack": 50, "buff": 25, "debuff": 25, "heal": 25, "status_hit": 50}
 
 
 def for_stage(stage: str) -> Difficulty | None:

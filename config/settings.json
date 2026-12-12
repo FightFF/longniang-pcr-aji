@@ -1,4 +1,6 @@
 {
+  "update_check": true,
+  "auto_install": false,
   "stop_key": "F12",
   "drill": {"guild_mark": "guild_cile", "guild_name": "慈乐之音"},
   "walk": {"steps": 3, "pick": "auto", "team": "role", "defeat_retries": 2, "battle_timeout": 300, "survey": true, "max_restarts": 3, "unknown_event": "first",

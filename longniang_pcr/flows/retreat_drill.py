@@ -49,6 +49,7 @@ class RetreatDrill:
         self.pass_before: np.ndarray | None = None
         self.seen_confirm = False
         self.seen_pick3 = False                      # 见过「角色选择」了：之后的地图才是可以撤退的地图
+        self.retreat_requested = False
         self.ended = False                           # 已经在「结束确认」里点了确认
         self.departed = False
         self.result: dict[str, Any] = {}
@@ -118,13 +119,14 @@ class RetreatDrill:
                 elif not self.seen_pick3:
                     r.wait_leave(page, 4.0)          # 刚出发：出发奖励和角色选择还没弹出来，先不动
                 else:
-                    r.tap(s, BOX["map.retreat"], "撤退（无报酬）")
+                    self.retreat_requested = r.tap(s, BOX["map.retreat"], "撤退（无报酬）") == "tapped"
                     r.wait_leave(page)
-            elif page == "dlg_end" and self.seen_pick3:
+            elif page == "dlg_end" and self.seen_pick3 and self.retreat_requested and not self.ended:
+                self.retreat_requested = False
                 if not r.book.has_mark(s.img, "end_refund"):
                     r.log.shot(s.img, "end_without_refund", png=True)
                     raise Halt("「结束确认」里没看到“将返还迷宫通行证”这行字，不点确认，停下")
-                if r.tap(s, BOX["end.ok"], "确认（撤退，退回通行证）") != "changed":
+                if r.tap(s, BOX["end.ok"], "确认（撤退，退回通行证）") == "tapped":
                     self.ended = True
                 r.wait_leave(page)
             else:

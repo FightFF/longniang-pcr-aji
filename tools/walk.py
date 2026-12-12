@@ -397,6 +397,8 @@ def main() -> int:
                     unknown_timeout=float(lim.get("unknown_timeout", 20)), wait_timeout=float(lim.get("wait_timeout", 90)),
                     unknown_wait=max(0.0, float(lim.get("unknown_wait", 1800))))
     runner = Runner(dev, book, human, log, stop, step_mode=not args.auto, limits=limits)
+    runner.fast_actions = bool(wk.get("fast_actions", True))
+    log.event("walk_speed", fast_actions=runner.fast_actions)
     if bool(cfg.get("notify", True)):                # 认不出画面、要你手动点过去的时候，右下角叫一声
         runner.on_ask = lambda text: NT.toast("龙娘pcr · 等你点一下", text)
     # 挂机（2026-11-24）：换日、连接出错会把游戏退回标题画面——认得出来就自己走回迷宫接着打；连续打几局；运行期间不让电脑睡过去
@@ -449,7 +451,8 @@ def main() -> int:
         pick = tuple(str(x) for x in raw_pick)
     else:
         pick = tuple(int(x) - 1 for x in raw_pick)
-    team_mode = "order" if str(wk.get("team", "role")) == "order" else "role"
+    # 兼容旧配置，但不允许顺序填队或关闭模型后绕过编队裁决。
+    team_mode = "role"
     configured_retries = int(wk.get("defeat_retries", 2))
     defeat_retries = max(0, min(4, configured_retries))
     effective_retries = max(defeat_retries, tier.retries or 0)
@@ -470,24 +473,16 @@ def main() -> int:
             log.say("  " + chars.reset_note)
     growth = (chars.seed_path or chars.path).with_name("account_growth.json")
     estimate = (bool(wk.get("estimate", True)) or args.mzq) and not args.no_mzq
-    offline_combined = team_mode == "role" and bool(wk.get("offline_combined", False))
     combined = None
-    if offline_combined:
-        try:
-            combined = journey_combined.CombinedPolicy(journey_combined.MODEL_PATH)
-        except (OSError, ValueError) as exc:
-            log.event("combined_unavailable", reason=str(exc))
-            log.say(f"  离线组合未加载：{exc}")
-    advisor = (AD.load(paths.PROJECT_ROOT / "data", portraits=chars, account_growth=growth, prewarm=estimate)
-               if team_mode == "role" and (estimate or combined is not None) else None)
+    try:
+        combined = journey_combined.CombinedPolicy(journey_combined.MODEL_PATH)
+    except (OSError, ValueError) as exc:
+        log.event("combined_unavailable", reason=str(exc))
+        log.say(f"  L1/L2 加载失败：{exc}")
+    advisor = AD.load(paths.PROJECT_ROOT / "data", portraits=chars, account_growth=growth, prewarm=False)
     if combined is not None and advisor is not None:
-        log.say("  实战编队启用 L1/L2，规则兜底。"
-                + ("开战条件核实后由 MZQ 试打裁决。" if estimate else "MZQ 实战裁决已关闭。"))
-    elif team_mode == "role":
-        log.say("  编队模式：按角色能力和敌方对策。")
-    if team_mode == "role" and (combined is None or advisor is None):
-        if advisor is not None and estimate:
-            log.say("  战斗估算：MZQ 试打可比较的单队极难和首领阵容。")
+        log.say("  实战编队必须由 L1/L2 提名。"
+                + ("同条件试打后由 MZQ 裁决。" if estimate else "仅使用离线模型。"))
     dmg = DM.DamageBook(state_dir / "damage.json") if team_mode == "role" else None
     report_on = (bool(wk.get("damage_report", False)) or args.report) and dmg is not None and not args.no_report
     if dmg is not None:
@@ -570,7 +565,7 @@ def main() -> int:
                         damage=dmg, damage_report=report_on, adopt=adopt, tier=tier, reroll=reroll,
                         auto_equip=auto_equip, settle_score=settle, settle_spend=settle_spend, final_stop=final_stop,
                          resume=resume, combined_policy=combined, estimate=estimate,
-                         combined_rewards_required=offline_combined,
+                         combined_rewards_required=True,
                          capture_battle_hud=bool(wk.get("capture_battle_hud", False)))
             adopt, resume = False, False
             try:

@@ -134,6 +134,8 @@ class CharBook:
         self.seed_path = Path(seed_path) if seed_path else None
         self.table: dict[str, Any] = dict((table or {}).get("chars") or {})
         self.known_names: set[str] = set((table or {}).get("names") or []) | set(self.table)     # 正式名单（全名）：只认这里面有的名字
+        # 实机已见、尚无面板的形态只参与识别，保留「更新角色」发现新角色的能力。
+        self.known_names.update((table or {}).get("recognition_only", ()))
         self.builtin_names: frozenset[str] = frozenset((table or {}).get("names") or [])           # 项目自带的那份名单（「更新角色」拿它分辨“新角色”和“老角色变强了”）
         self.ids: dict[str, int] = dict((table or {}).get("ids") or {})
         self.ocr_fix: dict[str, str] = dict((table or {}).get("ocr_fix") or {})                  # OCR 每次都读错的字：读到的 → 实际的（“珀” → “碧”）

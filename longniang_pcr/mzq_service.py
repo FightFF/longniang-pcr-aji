@@ -29,6 +29,9 @@ RF_RESOURCE_FILES = {
     "Data/StreamingAssets/AB/all_battleunitprefab_100601.unity3d",
 }
 RF_PROBE_LIMIT = 12
+RELAY_BUILD_SHA256 = "9403a39e9f23f32866208dfee38c4259dc0d7500064f45f82e0ac2e05beaa6d8"
+RF_REQUEST_TIMEOUT = 25.0
+RF_PROBE_BUDGET = 50.0  # Leave headroom inside the 60 s single-team review.
 _RF_CACHE_LOCK = threading.Lock()
 RETRY_COOLDOWN = 20
 STARTUP_DISK_HEADROOM = 512 * 1024 * 1024
@@ -45,6 +48,10 @@ class MzqTransientError(MzqError):
 
 class MzqTimeout(MzqTransientError):
     """The service exceeded a startup or communication deadline."""
+
+
+class RFProbeTimeout(MzqTimeout):
+    """Only the optional skill comparison expired. The process is still alive."""
 
 
 def _network_path(path: Path) -> bool:
@@ -206,20 +213,21 @@ class MzqService:
             return None
         process = self.process
         job = Future()
+        deadline = time.monotonic() + RF_PROBE_BUDGET
 
         def verify():
             try:
                 with self.lock:
                     if process is not self.process or not self.verified_rf():
                         raise MzqTransientError("MZQ 进程已变化，无法核对国服技能")
-                    job.set_result(self._probe_rf(pairs, fallback=fallback))
+                    job.set_result(self._probe_rf(pairs, fallback=fallback, deadline=deadline))
             except Exception as exc:
                 job.set_exception(exc)
 
         threading.Thread(target=verify, daemon=True, name="mzq-rf-probe").start()
         return job
 
-    def _probe_rf(self, pairs, *, fallback=None):
+    def _probe_rf(self, pairs, *, deadline, fallback=None):
         pending = [rule for rule in pairs if rule not in self.rf_coverage | self._rf_attempted]
         if not pending:
             return {}
@@ -233,10 +241,10 @@ class MzqService:
         try:
             for offset in range(0, len(pending), RF_PROBE_LIMIT):
                 batch = pending[offset:offset + RF_PROBE_LIMIT]
-                checked = self._compare_rf(base, pairs, batch, support=False)
+                checked = self._compare_rf(base, pairs, batch, support=False, deadline=deadline)
                 missed = [rule for rule in batch if not checked[rule]]
                 if missed:
-                    checked.update(self._compare_rf(base, pairs, missed, support=True))
+                    checked.update(self._compare_rf(base, pairs, missed, support=True, deadline=deadline))
                 self._rf_attempted = self._rf_attempted.union(checked)
                 verdicts.update(checked)
         finally:
@@ -244,14 +252,31 @@ class MzqService:
                 self._save_rf_cache(proved)
         return verdicts
 
-    def _compare_rf(self, base, pairs, rules, *, support):
+    def _compare_rf(self, base, pairs, rules, *, support, deadline):
         requests = []
         for rule in rules:
             # Some units are defeated before their target skill can fire solo.
             partners = [p for p in base["PlayerList"] if p["unitId"] != rule[0]][:4] if support else []
             requests.extend(dict(base, PlayerList=[*partners, player], SetToggles=[True] * (len(partners) + 1))
                             for player in pairs[rule][:2])
-        replies = self._post(requests, timeout=15, allow_failed=True)
+        # A slow first load can exceed 15 s on a VM. Retry only the identical
+        # paired request, never add timed-out rules to attempted or verified.
+        attempts = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or attempts == 2:
+                if not self.verified_rf():
+                    raise MzqTransientError("MZQ 动作对照超时且进程已失效")
+                phase = "带队" if support else "单人"
+                raise RFProbeTimeout(f"MZQ {phase}动作对照超时（{attempts} 次请求，角色 "
+                                     + "、".join(str(rule[0]) for rule in rules) + "）")
+            attempts += 1
+            try:
+                replies = self._post(requests, timeout=min(RF_REQUEST_TIMEOUT, remaining), allow_failed=True)
+                break
+            except TimeoutError:
+                if not self.verified_rf():
+                    raise MzqTransientError("MZQ 动作对照时进程已失效") from None
         verdicts = {}
         for i, rule in enumerate(rules):
             start = i * 2
@@ -512,12 +537,17 @@ class MzqService:
             env["DOTNET_PROCESSOR_COUNT"] = str(cpu_limit)
         try:
             exe = self._launch_paths(server, exe, env, exe_hash)
+            self.launch_exe = exe
+            self.relay_readings = None
             self._launch(exe, env, cpu_limit, cwd=server)
             if official and probe_request is None:
                 if cfg.get("version_data", {}).get("useJP") is not True:
                     self._ready_rf(coverage, self._official_rf_resources(server, databases, exe_hash))
                 return
             result, = self._post(probes, timeout=120)
+            if probes[0].get("LabyrinthQuestId"):
+                self.relay_readings = all(isinstance(result.get(key), list) and result[key]
+                                          for key in ("RelayStart", "RelayEnd"))
         except (OSError, http.client.HTTPException, subprocess.SubprocessError, MzqError) as exc:
             code = self.process.poll() if self.process is not None else None
             if code is not None and code & 0xFFFFFFFF == 0xC0000006:
@@ -666,6 +696,23 @@ def _host_config(name, project_root):
     return local if local.is_file() else root / f"{name}.json"
 
 
+def _prefer_local_relay(independent: Path, local: Path) -> bool:
+    # 普通下载版可能没有接力扩展。两种模式共用同一个已验证构建，避免重复启动。
+    try:
+        cfg = json.loads(independent.read_bytes())
+        if not isinstance(cfg, dict) or "files" in cfg or cfg.get("official") is not True:
+            return False
+        bundle = json.loads(local.read_bytes())
+        folder = bundle.get("server_dir", ".")
+        return (folder in (".", "server")
+                and bundle["files"]["PCRCalculatorServer.exe"] == RELAY_BUILD_SHA256
+                and (local.parent / folder / "PCRCalculatorServer.exe").is_file()
+                and (local.parent / folder / "startup-probe.json").is_file()
+                and any((local.parent / folder).glob("*.db")))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def discover_config(project_root: Path | None = None) -> tuple[Path, bool, str]:
     root = project_root or PROJECT_ROOT
     resource_dir = paths.mzq_dir()
@@ -674,6 +721,9 @@ def discover_config(project_root: Path | None = None) -> tuple[Path, bool, str]:
         if override.is_file():
             return override, True, "环境变量目录"
         resource_dir = paths.runtime_dir(create=False) / "mzq"
+    local = root / "mzq" / "bundled.json"
+    if local.is_file() and _prefer_local_relay(resource_dir / "bundled.json", local):
+        return local, True, "内置接力版"
     for folder, source in ((resource_dir, "独立资源目录"), (root / "mzq", "内置目录")):
         config = folder / "bundled.json"
         if config.is_file():
@@ -759,3 +809,8 @@ def ensure_ready():
     _service.ensure_ready()
     if _relay is not _service:
         _relay.ensure_ready()
+
+
+def relay_status():
+    return {"config": str(_relay.config), "exe": str(getattr(_relay, "launch_exe", "")),
+            "readings": getattr(_relay, "relay_readings", None)}

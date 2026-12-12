@@ -357,7 +357,10 @@ class Advisor:
                 result = _result(request, reply, ids)
                 start, end = reply.get("RelayStart"), reply.get("RelayEnd")
                 if not isinstance(start, list) or not isinstance(end, list):
-                    raise Incomparable("当前 MZQ 未返回敌方分槽接力读数")
+                    missing = "、".join(key for key in ("RelayStart", "RelayEnd")
+                                       if not isinstance(reply.get(key), list))
+                    raise Incomparable(f"第 {i + 1} 队缺少 {missing}，无法继承敌方血量。"
+                                       f"请核对接力版 MZQ：{mzq_service.relay_status()['exe']}")
                 if (any(not isinstance(row, list) or len(row) != 4 for row in (*start, *end))
                         or [[e, hp] for e, hp, _, _ in start] != request["LabyrinthRelayStartHp"]
                         or [[e, cap] for e, _, cap, _ in start] != caps

@@ -242,14 +242,10 @@ class RosterScan:
         path = self.chars.path.with_name("account_growth.json")
         path.parent.mkdir(parents=True,exist_ok=True)
         previous = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-        if "alpha_activated_node_ids" in previous:
-            data["alpha_activated_node_ids"] = previous["alpha_activated_node_ids"]
-            if "alpha_tree_full" in previous:
-                data["alpha_tree_full"] = previous["alpha_tree_full"]
-        elif previous.get("alpha_tree_full") is False:
-            data["alpha_tree_full"] = False
-        else:
-            data["alpha_tree_full"] = True
+        # 普通角色扫描没有打开阿尔法页，不能据此推断全满。
+        for key in ("alpha", "alpha_activated_node_ids", "alpha_tree_full"):
+            if key in previous:
+                data[key] = previous[key]
         coverage = {"elements":len(data["levels"]), "roles":len(roles),
                     "mastery_cards":sum(map(len,roles.values())),
                     "node_counts":[key for key in ("element_nodes","master_nodes") if key in data]}
@@ -268,7 +264,7 @@ class RosterScan:
         self.log.say(f"  账号练度已保存到 {path.name}。这次读到 {coverage['elements']}/5 个属性、"
                      f"{coverage['mastery_cards']}/32 张职能卡、{len(coverage['node_counts'])}/2 个技能节点数。")
         if not standalone:
-            self.log.say("  模拟的阿尔法强化默认按全满。")
+            self.log.say("  保留已有阿尔法记录，未确认时默认全满。")
             frame = self._shot()
             if active(to_norm(frame))!=3:
                 self._halt(frame, "未确认角色导航所在页面")

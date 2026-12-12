@@ -368,6 +368,11 @@ class Observer:
             return
         if source == "购买":
             ids = identify(read_screen(img, (350, 235, 580, 108)))
+            if not ids:
+                # 压缩回执偶尔漏字，扩大上下留白再读一次，仅接受同系列的唯一匹配。
+                retry = identify(read_screen(img, (350, 225, 580, 135)))
+                if len(retry) == 1 and catalog()["items"][retry[0]]["series"] == series:
+                    ids = retry
             book.gain(token, source, ids[0] if len(ids) == 1 else None, series=series)
             self.echo = book.entries[-1]
             return

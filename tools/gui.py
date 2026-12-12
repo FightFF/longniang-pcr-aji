@@ -34,7 +34,7 @@ ROOT = TOOLS.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from longniang_pcr import openings, paths  # noqa: E402
-from tools import mzq_manager  # noqa: E402
+from tools import mzq_manager, update  # noqa: E402
 
 MAX_LINES = 6000
 LOGO = ROOT / "assets" / "logo_256.png"
@@ -88,7 +88,8 @@ GROUPS = (("黎明界迷宫", ("15",)), ("其他", ("16", "17", IMPORT_XLN, "6",
 EXPORT = "6"              # 「导出排查包」
 RESET = "8"               # 清除测试分支记录，保留账号名单和设置
 FIRST_RUN = "9"           # 「首次设置」：不在上面的分组里——只在还没做过的时候，在界面最上面单独显示一张卡片
-GUI_KEYS = {FIRST_RUN, MZQ_IMPORT, MZQ_DOWNLOAD, MZQ_DOWNLOAD_DB, *(key for _, keys in GROUPS for key in keys)}
+UPGRADE = "upgrade"
+GUI_KEYS = {UPGRADE, FIRST_RUN, MZQ_IMPORT, MZQ_DOWNLOAD, MZQ_DOWNLOAD_DB, *(key for _, keys in GROUPS for key in keys)}
 
 
 def first_run_needed(root: Path = ROOT) -> bool:
@@ -103,6 +104,11 @@ def build_cmd(key: str, items: dict[str, tuple], opts: dict[str, Any], python: s
     """界面上点了某一项 → 要运行的命令。opts 是那一项的小选项。"""
     if key not in GUI_KEYS:
         raise KeyError(key)
+    if key == UPGRADE:
+        tag = opts.get("tag")
+        if not isinstance(tag, str) or not update.parse_version(tag) or not tag.endswith("-aji"):
+            raise ValueError("无效更新版本")
+        return [python, str(TOOLS / "update.py"), "--yes", "--target=" + tag]
     if key == RESET:
         return [python, str(TOOLS / "reset.py"), "--tag-scoring"]
     if key == EXPORT:
@@ -374,7 +380,9 @@ class Launcher:
     def __init__(self, items: dict[str, tuple], extra: dict[str, tuple], release: bool = False, root: Path = ROOT,
                  python: str = ""):
         self.items, self.release, self.root, self.python = items, release, Path(root), python or child_python()
+        self.update_tag = None
         self.extra = {**extra,
+                      UPGRADE: ("程序更新", "正式"),
                       MZQ_IMPORT: ("本地导入 MZQ", "正式"),
                       MZQ_DOWNLOAD: ("下载官方 MZQ", "正式"),
                       MZQ_DOWNLOAD_DB: ("下载 MZQ 数据库", "正式"),
@@ -454,7 +462,9 @@ class Launcher:
         mins = (job.ended - job.started) / 60
         self.last = f"「{job.name}」结束了（{'正常' if code == 0 else '代码 ' + str(code)}，用时 {mins:.1f} 分钟）"
         self.note(f"—— {self.last} ——")
-        if code == 0 and job.key == RESET and self.facts.get("reset"):
+        installed = (job.key == UPGRADE and self.update_tag
+                     and "v" + update.local_version(self.root) == self.update_tag)
+        if code == 0 and (installed or (job.key == RESET and self.facts.get("reset"))):
             # 换上了新版本 / 重置好了：界面要重新打开才是新的
             self.restart = time.time()
 
@@ -469,6 +479,8 @@ class Launcher:
             return self._start_cmd(name, cmd, key)
 
     def _start_cmd(self, name: str, cmd: list[str], key: str) -> tuple[bool, str]:
+        if self.restart:
+            return False, "正在重新打开界面"
         if self.running():
             return False, f"「{self.job.name}」还在运行，先等它结束或者点停止"
         rt = Path(os.environ.get("LNPCR_RUNTIME") or self.root)
@@ -488,6 +500,8 @@ class Launcher:
         return True, ""
 
     def start(self, key: str, opts: dict[str, Any] | None = None) -> tuple[bool, str]:
+        if key == UPGRADE and (not self.update_tag or (opts or {}).get("tag") != self.update_tag):
+            return False, "请先检查可用版本"
         if key not in GUI_KEYS or (key not in self.items and key not in self.extra):
             return False, "没有这一项"
         tag = self.items[key][2] if key in self.items else self.extra[key][1]
@@ -564,6 +578,8 @@ class Launcher:
         if not self.running():
             return False, "现在没有在运行的功能"
         job = self.job
+        if job.key == UPGRADE:
+            return False, "正在更新程序，请等更新结束"
         if force:
             job.proc.kill()
             self.note("—— 已强制结束。如果刚才正在点游戏，回游戏里看一眼画面 ——")
@@ -582,7 +598,10 @@ class Launcher:
             job = self.job
         try:
             if job is not None and job.proc.poll() is None:
-                self._shutdown_job(job, wait)
+                if job.key == UPGRADE:
+                    job.proc.wait()
+                else:
+                    self._shutdown_job(job, wait)
         finally:
             self._kill_processes(mzq_processes(self.root))
 
@@ -842,6 +861,7 @@ details.runs{margin:2px 0 8px}details.runs>summary{cursor:pointer;font-size:12px
 .rolerow+.rolerow{margin-top:7px}
 </style></head><body>
 <header><img id="logo" alt="" onerror="this.style.display='none'"><div class="ttl"><b>__APP_NAME__</b> <small style="color:var(--ink2);font-size:10px">V__VERSION__</small></div>
+ <button id="upgrade" type="button" onclick="checkRelease(true)">检查更新</button>
  <button id="opening-open" class="ghost" type="button" onclick="openOpening()">开局选人</button>
  <button id="exit-all" type="button" onclick="exitAll()">完全退出</button></header>
 <div id="status"><span id="dot"></span><span id="what">空闲</span><span id="doing">点「开始」</span>
@@ -1088,6 +1108,7 @@ function drawHero(){
   h += '<div class="gorow"><button class="primary" data-key="15" onclick="run(\'15\')">开始</button></div>' +
     '<div class="note">两种模式都不勾时停在最终首领前。商店按期望 DP 购买，路线会过滤交叉假连线并自动纠偏。</div>';
   $('hero').innerHTML = h; $('hero').style.display = '';
+
   showMzqStatus();
   const spend = $('o_15_spend'), collect = $('o_15_retreat_loop');
   spend.addEventListener('change', () => { if (spend.checked) collect.checked = false; spendGate(); });
@@ -1124,6 +1145,26 @@ function detail(set){
   $('bdetail').textContent = on ? '◂ 返回' : '输出 ▸';
   try { localStorage.setItem('lnpcr_detail', on ? '1' : '0'); } catch (e) {}
   if (on) { const log = $('log'); log.scrollTop = log.scrollHeight; }
+}
+let autoInstall = false;
+async function checkRelease(manual){
+  const button = $('upgrade');
+  if (button.disabled) return;
+  button.disabled = true;
+  try {
+    const info = await api('/api/release');
+    button.textContent = info.tag ? '更新至 ' + info.tag : '检查更新';
+    const automatic = !manual && info.ok && info.tag && autoInstall && !running && !gone;
+    if (!manual && !automatic) return;
+    if (!info.ok || !info.tag) return await tellBox(info.msg || '暂无可安装的新版本。');
+    if (running) return await tellBox('请等待当前任务结束。');
+    if (!automatic && !await askBox('从 GitHub 下载阿吉版 ' + info.tag + '？校验后自动备份、安装并重新打开界面。保留设置、账号和运行记录。')) return;
+    const result = await api('/api/run', {key:'upgrade', opts:{tag:info.tag}});
+    if (!result.ok) await tellBox(result.msg);
+    else if (!$('log').offsetHeight) detail(true);
+  } catch (e) {
+    if (manual) await tellBox('暂时无法检查更新。');
+  } finally { button.disabled = false; }
 }
 async function run(key, growthOnly = false){
   const updatesMzq = key === 'mzq_import' || key === 'mzq_download' || key === 'mzq_download_db';
@@ -1305,6 +1346,8 @@ window.addEventListener('pagehide', () => { if (!gone) navigator.sendBeacon('/ap
   try { if (localStorage.getItem('lnpcr_detail') === '1' || new URLSearchParams(location.search).get('detail') === '1') detail(true); } catch (e) {}
   const m = await api('/api/menu'); menu = m.groups; firstRun = !!m.first_run; mzqStatus = m.mzq;
   drawMenu(); loadStats(); poll(); setInterval(poll, 450);
+  autoInstall = m.auto_install === true;
+  if (m.update_check) checkRelease(false);
 })();
 </script></body></html>
 """
@@ -1363,8 +1406,25 @@ class Server:
                 if path == "/":
                     outer.seen_page = True
                     self._send(200, page_html().encode("utf-8"), "text/html; charset=utf-8")
+                elif path == "/api/release":
+                    la = outer.launcher
+                    try:
+                        best = update.available(la.root, update.Net(timeout=6))
+                        with la.lock:
+                            if not la.running() or la.job.key != UPGRADE:
+                                la.update_tag = best[1] if best else None
+                            tag = la.update_tag
+                        self._json({"ok": True, "tag": tag})
+                    except (update.UpdateError, OSError) as exc:
+                        self._json({"ok": False, "msg": str(exc)})
                 elif path == "/api/menu":
+                    try:
+                        settings = _settings_document(outer.launcher.root / "config/settings.json")
+                    except (ValueError, OSError):
+                        settings = {"update_check": False}
                     self._json({"groups": outer.launcher.menu(),
+                                "update_check": settings.get("update_check", True) is True,
+                                "auto_install": settings.get("auto_install") is True,
                                 "first_run": first_run_needed(outer.launcher.root),
                                 "mzq": mzq_manager.check_status(outer.launcher.root)})
                 elif path == "/api/mzq":
@@ -1504,76 +1564,6 @@ def close_app_windows(port: int) -> None:
     api.EnumWindows(close_matching, 0)
 
 
-def shrink_window(wait: float = 10.0, size: tuple[int, int] = WINDOW_SIZE, api: Any = None,
-                  hint: str = "", say: Any = None, tick: float = 0.06) -> int:
-    """等待浏览器应用窗口出现，必要时校正一次。"""
-    say = say or (lambda text: None)
-    set_dpi_context = None
-    if api is None:
-        if sys.platform != "win32":
-            return 0
-        import ctypes
-        from ctypes import wintypes
-
-        api = ctypes.windll.user32
-        proto = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-        text = lambda fn, hwnd, n: (lambda b: (fn(hwnd, b, n), b.value)[1])(ctypes.create_unicode_buffer(n))      # noqa: E731
-        set_dpi_context = getattr(api, "SetThreadDpiAwarenessContext", None)
-        if set_dpi_context is not None:
-            set_dpi_context.argtypes = [ctypes.c_void_p]
-            set_dpi_context.restype = ctypes.c_void_p
-
-        def size_of(hwnd: Any) -> tuple[int, int]:
-            r = wintypes.RECT()
-            api.GetWindowRect(hwnd, ctypes.byref(r))
-            return int(r.right - r.left), int(r.bottom - r.top)
-    else:
-        proto, text, size_of = (lambda f: f), (lambda fn, hwnd, n: fn(hwnd)), api.GetWindowRect
-
-    deadline = time.monotonic() + wait
-    while True:
-        found: list[tuple[Any, bool]] = []
-
-        def each(hwnd: Any, _l: Any) -> bool:
-            if api.IsWindowVisible(hwnd) and text(api.GetClassNameW, hwnd, 80).startswith("Chrome_WidgetWin"):
-                name = text(api.GetWindowTextW, hwnd, 300)
-                address_match = bool(hint and hint in name)
-                if address_match or name.startswith(WINDOW_TITLE):
-                    found.append((hwnd, address_match))
-            return True
-
-        api.EnumWindows(proto(each), 0)
-        if found:
-            hwnd, _ = max(found, key=lambda match: match[1])
-            break
-        if time.monotonic() >= deadline:
-            say("  界面窗口：未找到可校正尺寸的应用窗口。")
-            return 0
-        time.sleep(tick)
-
-    # 让 GetWindowRect 和 SetWindowPos 使用与目标 DPI 一致的物理坐标。
-    prior_context = set_dpi_context(-4) if set_dpi_context is not None else None  # PER_MONITOR_AWARE_V2
-    try:
-        get_dpi = getattr(api, "GetDpiForWindow", None)
-        dpi = (get_dpi(hwnd) if get_dpi is not None else 0) or 96
-        want = tuple(round(axis * dpi / 96) for axis in size)
-        was = size_of(hwnd)
-        if api.IsZoomed(hwnd):
-            api.ShowWindow(hwnd, 9)                  # SW_RESTORE
-            restored = size_of(hwnd)
-        else:
-            restored = was
-        if all(abs(actual - target) <= 8 for actual, target in zip(restored, want)):
-            return 0
-        changed = api.SetWindowPos(hwnd, 0, 0, 0, *want, 0x0002 | 0x0004 | 0x0010)
-        if changed:
-            say(f"  界面窗口：{was[0]}×{was[1]} → {want[0]}×{want[1]}（DPI {dpi}）。")
-        return int(bool(changed))
-    finally:
-        if prior_context:
-            set_dpi_context(prior_context)
-
-
 def open_window(url: str) -> str:
     """用 Edge / Chrome 的“应用窗口”打开（没有地址栏，看着就是个普通窗口）；都没有就用默认浏览器。返回用的是什么。"""
     if sys.platform == "win32":
@@ -1586,7 +1576,14 @@ def open_window(url: str) -> str:
         for exe in cands:
             if exe.exists():
                 try:
-                    subprocess.Popen([str(exe), f"--app={url}&app=1", f"--window-size={WINDOW_SIZE[0]},{WINDOW_SIZE[1]}"])   # noqa: S603
+                    # 独立配置避免复用桌面浏览器的窗口布局。尺寸只在创建时指定。
+                    local = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir())
+                    profile = local / "LongniangPCR" / "Browser" / exe.stem
+                    subprocess.Popen([  # noqa: S603
+                        str(exe), f"--user-data-dir={profile}", "--no-first-run",
+                        "--no-default-browser-check", "--disable-background-mode",
+                        f"--window-size={WINDOW_SIZE[0]},{WINDOW_SIZE[1]}", f"--app={url}&app=1",
+                    ])
                     return exe.stem
                 except OSError:
                     continue
@@ -1688,8 +1685,7 @@ def _auto_cleanup(root: Path) -> None:
 def main(items: dict[str, tuple], extra: dict[str, tuple], release: bool = False, windowless: bool = False) -> int:
     url = running_instance()
     if url:                                          # 已经开着：再给它开一个窗口就行
-        if open_window(url) not in ("", "默认浏览器"):
-            shrink_window(4.0, hint=urllib.parse.urlsplit(url).netloc, say=print)
+        open_window(url)
         return 0
     srv = Server(Launcher(items, extra, release))
     srv.serve()
@@ -1699,9 +1695,6 @@ def main(items: dict[str, tuple], extra: dict[str, tuple], release: bool = False
         pass
     write_lock(srv)
     how = open_window(srv.url)
-    if how not in ("", "默认浏览器"):                 # 应用窗口会照上次的大小打开：等它出来以后改成小窗口（不挡着后面的事）
-        threading.Thread(target=shrink_window, kwargs={"hint": f"127.0.0.1:{srv.port}", "say": print},
-                         name="gui-shrink", daemon=True).start()
     print("")
     print("  图形界面已经打开" + (f"（{how}）" if how else "失败了，请自己用浏览器打开下面的地址") + "。")
     print(f"  地址：{srv.url}")

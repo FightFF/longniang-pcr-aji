@@ -156,7 +156,8 @@ def status_cards(book: PageBook, norm: np.ndarray) -> list[Card]:
         scale = w / 118
         role, rs = _classify(book, norm, cx + 9 * scale, cy + 32 * scale, "ico_role_", ROLES, scale, pad=6)
         attr, as_ = _classify(book, norm, cx + 35 * scale, cy + 32 * scale, "ico_attr_", ATTRS, scale, pad=6)
-        cards.append(Card(cx, cy, role, attr, role_s=rs, attr_s=as_, fp=fingerprint(norm, cx, cy, w / 120)))
+        # 状况页外框宽 120，实际头像相对编队卡缩放为 120/128。
+        cards.append(Card(cx, cy, role, attr, role_s=rs, attr_s=as_, fp=fingerprint(norm, cx, cy, w / 128)))
     return sorted(cards, key=lambda card: (card.cy, card.cx))
 
 

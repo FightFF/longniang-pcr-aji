@@ -25,7 +25,7 @@ from math import floor, isfinite, sqrt
 from pathlib import Path
 from typing import Any
 
-from . import knight, labyrinth_env, mastery, relic_combat
+from . import alpha_combat, knight, labyrinth_env, mastery, relic_combat
 from .abilities import formation_damage
 from .battle_clock import TP_CAP, grant_action_tp, next_actor_action, run_cut_in, spend_ub_tp
 from .battle_damage import defense_multiplier, log_barrier_hit
@@ -312,13 +312,15 @@ class Battle:
         elements = [data.attrs.get(name) for name in team]
         factors = formation_damage(elements)
         account = {}
-        full_alpha = False
+        alpha_ids = None
         if self.include_account_mastery:
             profile = self.mods["knight"] if "knight" in self.mods else knight.settings()
             account = knight.bonuses(profile)
-            full_alpha = bool(self.labyrinth and isinstance(profile, dict) and profile.get("alpha_tree_full") is True)
+            if self.labyrinth:
+                alpha_ids = alpha_combat.resolve_ids(self.mods, profile or {})
         self.account_growth = account
-        self.alpha_stats = labyrinth_env.ALPHA_FULL_STATS if full_alpha else {}
+        self.alpha_known = alpha_ids is not None
+        self.alpha_stats, alpha_mastery = alpha_combat.modifiers(alpha_ids) if self.alpha_known else ({}, {})
         element_multiplier = 1 + self.mods.get("element_pct", 0) / 100
         self.formation = {}
         for name, attr in zip(team, elements):
@@ -354,9 +356,9 @@ class Battle:
             growth = {}
             if not unlisted:
                 growth = mastery.battle_growth(n, self.mods.get("mastery_slots")) if self.include_account_mastery else {}
-            if full_alpha:
+            if alpha_mastery:
                 growth = dict(growth)
-                for stat, value in labyrinth_env.ALPHA_FULL_MASTERY.items():
+                for stat, value in alpha_mastery.items():
                     growth[stat] = growth.get(stat, 0) + value
             self._apply_growth(st, u["atk"], data.attrs.get(n), growth)
             st["hp"] = st.get("hp", 1) * (1 + hp_pct / 100.0)
@@ -1113,6 +1115,14 @@ class Battle:
         if hit:
             self._normal_damage(actor, target)
 
+    def _speed_lands(self, a, target, level):
+        if not self.alpha_known or a.side != 0 or target.side != 1:
+            return True
+        chance = alpha_combat.speed_hit(
+            level, target.lv, a.mastery.get("status_hit", 0) + self.mods.get("ailment_hit", 0),
+            target.st.get("status_resist", 0), boss=target.boss)
+        return chance >= 1 or (chance > 0 and self.rng.random() < chance)
+
     def _skill_effects(self, a: Actor, sk: dict[str, Any], code: str, timing, *, frozen=False, cut_in=None):
         lv = a.level_of(code)
         start = self.t
@@ -1208,6 +1218,8 @@ class Battle:
                             speed = m if d[0] == 2 or m < 1 else 1.0 / m
                             if speed < 1 and x.st.get("slow_resist", 0) >= 100:
                                 continue
+                            if speed < 1 and not self._speed_lands(a, x, lv):
+                                continue
                             before = x.speed(t)
                             x.apply_speed(speed, t + dur, t)
                             if self.recruit_trace is not None and a.side == x.side == 0 and speed > 1:
@@ -1215,6 +1227,8 @@ class Battle:
                                 count = self.recruit_trace["speed"].setdefault(key, [0, 0])
                                 count[int(x.speed(t) <= before)] += 1
                     elif not (x.boss and CC_IMMUNE_BOSS) and x.invuln_until <= t:
+                        if not self._speed_lands(a, x, lv):
+                            continue
                         if getattr(x,"relic_cc_guard",0):
                             x.relic_cc_guard -= 1
                         else:

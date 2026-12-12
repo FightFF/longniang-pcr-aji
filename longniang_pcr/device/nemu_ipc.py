@@ -51,6 +51,10 @@ class NemuError(RuntimeError):
     pass
 
 
+class NemuTimeout(NemuError):
+    """后台调用尚未退出，不能再次向同一截图缓冲区写入。"""
+
+
 def call_with_timeout(fn: Callable[..., Any], timeout: float, *args: Any) -> Any:
     """在后台线程里调用，防止 DLL 卡死把整个测试拖住。"""
     box: dict[str, Any] = {}
@@ -65,7 +69,7 @@ def call_with_timeout(fn: Callable[..., Any], timeout: float, *args: Any) -> Any
     th.start()
     th.join(timeout)
     if th.is_alive():
-        raise NemuError(f"调用超过 {timeout:.0f} 秒没有返回")
+        raise NemuTimeout(f"调用超过 {timeout:.0f} 秒没有返回")
     if "error" in box:
         raise box["error"]
     return box.get("value")
