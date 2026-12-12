@@ -1,0 +1,20 @@
+# 用户运行数据、日志、截图、排查包、导入目录
+logs/
+recordings/
+排查包/
+导入/
+data/learned/*
+!data/learned/journey-independent.zip
+!data/learned/portraits.json
+config/mzq-local*.json
+config/mzq-relay-local*.json
+config/mzq-probe-local.json
+mzq/
+debug.log
+
+# 运行时临时文件
+__pycache__/
+*.pyc
+*.new
+*.old
+*.part

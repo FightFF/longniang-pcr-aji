@@ -1,0 +1,7 @@
+# Battle projections and score caches use byte-level SHA-256 checks.
+/data/ability_tags.json -text
+/data/battle.json -text
+/data/battle_timing.json -text
+/data/rotation_scores.json -text
+/tools/ability_lab/runtime/data/ability_tags.json -text
+/tools/ability_lab/runtime/data/rotation_scores.json -text
