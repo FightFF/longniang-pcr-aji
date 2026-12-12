@@ -3902,6 +3902,10 @@ class Walk:
             candidates = policy.road_tasks(3, self.road_enemy_count, self.enemy_levels)
             if len(candidates) > 1:
                 task_area, stage = 3, candidates
+        # 普通战人数或等级误读时，重扫己方名单无法改变敌方读数。
+        area_estimate = stage is None and self.battle_kind == "normal" and self.area in (1, 2, 3, 4, 5)
+        if area_estimate:
+            stage = policy.road_tasks(self.area, None, ()) or None
         names, mods = self._combined_inputs(units)
         if stage is None or mods is None or self.advisor is None:
             if not tb.get("combined_missing"):
@@ -3918,7 +3922,8 @@ class Walk:
             return False, None
         borrowed = frozenset(u.name for u in units if u.unlisted and u.name in names)
         evidence = policy.evidence_key(self.advisor, names)
-        key = journey_combined.fingerprint((self.battles, self.attempt, self.area, stage, names, sorted(borrowed), mods, evidence))
+        key = journey_combined.fingerprint((self.battles, self.attempt, self.area, stage, area_estimate,
+                                            names, sorted(borrowed), mods, evidence))
         saved = tb.get("combined")
         if saved is None or saved[0] != key:
             eligible = None
@@ -3946,6 +3951,12 @@ class Walk:
                 saved[2].cancel()
             try:
                 opening = policy.capture(self.advisor, names, borrowed, stage, self.battle_kind, task_area, mods)
+                if area_estimate:
+                    opening.state.update(partial_inputs=True, road_area_estimate=True)
+                    self.r.log.event("road_area_estimate", n=self.battles + 1, area=self.area,
+                                     enemy_count=self.road_enemy_count, enemy_levels=self.enemy_levels,
+                                     candidates=len(stage))
+                    self.r.log.say(f"      普通战敌阵未匹配，L1/L2 按本区 {len(stage)} 个候选离线配队，跳过 MZQ。")
                 if task_area != self.area:
                     opening.state.update(partial_inputs=True, proxy_area=task_area)
                     self.r.log.say(f"      {self.area} 区普通战显示 Lv.380，借用三区同规模敌阵离线估算。")
