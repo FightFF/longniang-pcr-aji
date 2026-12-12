@@ -1727,46 +1727,49 @@ class Walk:
             self._tap_wait(s, BOX["move.cancel"], "取消（这个首领不打）")
             return
         if r.tap(s, BOX["move.ok"], f"确认（移动到{MOVE_NAMES[kind]}）") != "changed":
-            self.moves.append(kind)
-            if kind != "normal":
-                self.road_preview = None
-            if kind == "event":                      # 事件完了以后回到地图，拿前后的数字算这个事件给了多少
-                self.ev_before, self.ev_area = dict(self.hud), self.area
-                self.slot_bets, self.bet_watch = 0, 0
-            self.attempt, self.boss_extra = 0, 0
-            self.mzq_relay_required = False
-            self.enemy, self.tweak, self.enemy_done, self.enemy_tries = None, None, False, 0
-            self.enemy_stage, self.enemy_levels, self.enemy_max_hp = None, (), None
-            self.learning_enemy = None
-            self.road_lineup = None
-            self.road_enemy_count = None
-            self.team_guard_tweak = None
-            self.weak = None
-            self.eff_tank = False
-            self.lost_how = None
-            self.tries, self.hp_log = [], []
-            self.tag_attempts.clear()
-            self.tag_result = None
-            if kind == "boss":
-                self._prepare_boss_teams(first=self.area == 3 and not self.took_over and "boss" not in self.moves[:-1])
-            else:
-                self.first_boss_setup = False
-                self.boss_preview = None
-                self._reset_joint_boss()
-                self.boss_ready_tabs.clear()
-                self.retry_clear_tabs = []
-                self.retry_clear_steps = 0
-            self.targets = None
-            self.recruit_team = []
-            self.recruit_win = False
-            self.battle_kind = kind if kind in ("normal", "extreme", "boss") else "extreme"   # 事件里的战斗按极难对待
+            self._enter_tile(kind)
             self.arriving, self.arrive_wait = True, 0
-            self.col += 1
-            self.cur_ly = self.pending.ly if self.pending is not None else None
-            if self.area_map is not None and self.cur_ly is not None and kind in ("normal", "extreme"):
-                self.area_map.set_tile(self.col, self.cur_ly, kind, True)
-            self.pending = None
             r.wait_leave(s.page)
+
+    def _enter_tile(self, kind: str) -> None:
+        self.moves.append(kind)
+        if kind != "normal":
+            self.road_preview = None
+        if kind == "event":                      # 事件完了以后回到地图，拿前后的数字算这个事件给了多少
+            self.ev_before, self.ev_area = dict(self.hud), self.area
+            self.slot_bets, self.bet_watch = 0, 0
+        self.attempt, self.boss_extra = 0, 0
+        self.mzq_relay_required = False
+        self.enemy, self.tweak, self.enemy_done, self.enemy_tries = None, None, False, 0
+        self.enemy_stage, self.enemy_levels, self.enemy_max_hp = None, (), None
+        self.learning_enemy = None
+        self.road_lineup = None
+        self.road_enemy_count = None
+        self.team_guard_tweak = None
+        self.weak = None
+        self.eff_tank = False
+        self.lost_how = None
+        self.tries, self.hp_log = [], []
+        self.tag_attempts.clear()
+        self.tag_result = None
+        if kind == "boss":
+            self._prepare_boss_teams(first=self.area == 3 and not self.took_over and "boss" not in self.moves[:-1])
+        else:
+            self.first_boss_setup = False
+            self.boss_preview = None
+            self._reset_joint_boss()
+            self.boss_ready_tabs.clear()
+            self.retry_clear_tabs = []
+            self.retry_clear_steps = 0
+        self.targets = None
+        self.recruit_team = []
+        self.recruit_win = False
+        self.battle_kind = kind if kind in ("normal", "extreme", "boss") else "extreme"   # 事件里的战斗按极难对待
+        self.col += 1
+        self.cur_ly = self.pending.ly if self.pending is not None else None
+        if self.area_map is not None and self.cur_ly is not None and kind in ("normal", "extreme"):
+            self.area_map.set_tile(self.col, self.cur_ly, kind, True)
+        self.pending = None
 
     def _team_settling(self, tv: TM.TeamView) -> bool:
         """刚点了名单里的一格：成员栏要多一个人、那一格要盖上对勾，画面才算跟上。没跟上就再等等，免得把人点下场。
@@ -4377,9 +4380,8 @@ class Walk:
                 or tweak.get("no_est")):
             return None
         stage = self._battle_stage(self._learning_enemy())
-        carried_state = self.attempt or (self.took_over and not self.moves)
-        if stage is None or len(plan.team) != 5 or carried_state or self._multi_boss():
-            reason = ("multi_boss" if self._multi_boss() else "unverified_start" if carried_state else
+        if stage is None or len(plan.team) != 5 or self.attempt or self._multi_boss():
+            reason = ("multi_boss" if self._multi_boss() else "unverified_start" if self.attempt else
                       "unverified_stage" if stage is None else "incomplete_lineup")
             self.r.log.event("estimate_fallback", backend="mzq", reason=reason, team_no=self.tb.get("boss_tab") if self.tb else None)
             return None
@@ -4416,6 +4418,10 @@ class Walk:
         lineups = [[u.name for u in team] for team in candidates]
         roster = self._complete_roster(units)
         mods = self._mods(sorted({name for team in lineups for name in team if name}), roster=roster)
+        if self.took_over and (roster is None or "verified_relics" not in mods):
+            reason = "缺少已核对的迷宫角色名单" if roster is None else "缺少已核对的遗物账本"
+            self.r.log.event("estimate_fallback", backend="mzq", stage=stage, reason=reason)
+            return None
         diagnostics = {}
         try:
             chosen, reason, results, replays = self.advisor.compare(lineups, stage, mods, diagnostics=diagnostics)
@@ -4830,13 +4836,14 @@ class Walk:
                                  for card, name in zip(members, self.face_names) if card is not None]
             self.last_front, self.last_had = self._actual_guards(self.recruit_team, weights)
         stage = self._battle_stage(enemy)
+        mods = self._mods(known)
         self.tag_attempts[row] = {
             "id": uuid4().hex, "scope": scope, "profiles": profiles, "names": names,
             "stage": stage,
             "simulate": bool(self.estimate and stage and row == 1 and self.battle_kind in ("boss", "extreme")
-                             and not self.attempt and not self._multi_boss() and (not self.took_over or self.moves)
+                             and not self.attempt and not self._multi_boss() and "verified_relics" in mods
                              and not (self.tweak or {}).get("no_est")),
-            "mods": self._mods(known),
+            "mods": mods,
             "tag": self._damage_tag(self.battle_kind, self.targets),
             "enemy_profile": {"name": enemy, "targets": self.targets, "guide": dict(self.tweak or {})},
             "metadata": {"team_size": len(names), "conditions": {
@@ -6748,6 +6755,9 @@ class Walk:
                 if self.want_retreat:                # 打输了决定撤退：从这里回地图
                     self._tap_wait(s, BOX["ready.map"], "查看地图（不打了，回地图撤退）")
                     continue
+                # 续打时重开脚下的战斗格会直接进准备页，跳过移动确认。
+                if self.pending is not None and self.pending.label in ("normal", "extreme", "boss"):
+                    self._enter_tile(self.pending.label)
                 self.weak = CD.weak_attr(r.book, s.img)
                 if self.weak:
                     r.log.say(f"      敌人的弱点属性：{CD.ATTR_CN[self.weak]}")
