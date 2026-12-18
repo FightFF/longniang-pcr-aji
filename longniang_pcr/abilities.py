@@ -3,52 +3,10 @@ from __future__ import annotations
 
 from functools import lru_cache
 import json
-import hashlib
-import warnings
 from math import isfinite
 
 from . import mastery
-from .paths import PROJECT_ROOT
-
-
-def rotation_inputs(root):
-    inputs = {"model": "cn-gold5-neutral-mastery-action-timing-ub-log-alpha-hit-crit-status"}
-    for name in ("battle.json", "ability_tags.json", "battle_timing.json"):
-        path = root / name
-        if name == "battle_timing.json" and not path.is_file():
-            continue
-        with path.open("rb") as stream:
-            inputs[name] = hashlib.file_digest(stream, "sha256").hexdigest()
-    return inputs
-
-
-@lru_cache(maxsize=1)
-def _rotations():
-    root = PROJECT_ROOT / "data"
-    path = root / "rotation_scores.json"
-    if not path.exists():
-        return {}
-    document = json.loads(path.read_text(encoding="utf8"))
-    if document.get("inputs") != rotation_inputs(root):
-        warnings.warn("模拟输出分与当前角色资料版本不符，本次使用静态标签")
-        return {}
-    return document["scores"]
-
-
-@lru_cache(maxsize=1)
-def _dataset() -> dict:
-    path = PROJECT_ROOT / "data" / "ability_tags.json"
-    try:
-        with path.open(encoding="utf-8") as file:
-            data = json.load(file)
-        for name, modes in _rotations().items():
-            for mode, scores in modes.items():
-                panel = data["profiles"].get(name, {}).get(mode)
-                if panel and not panel.get("opening_environment"):
-                    panel["scores"].update(scores)
-        return data
-    except FileNotFoundError:
-        return {}
+from .engine_data import ENGINE_DATA, ability_dataset as _dataset, rotations as _rotations, rotation_inputs as rotation_inputs
 
 
 def _number(value: object) -> bool:
@@ -208,7 +166,7 @@ def _immune(tweak: dict, tag: str) -> bool:
 
 @lru_cache(maxsize=1)
 def _combat_units():
-    path = PROJECT_ROOT / "data" / "battle.json"
+    path = ENGINE_DATA / "battle.json"
     return json.loads(path.read_text(encoding="utf-8"))["units"] if path.is_file() else {}
 
 

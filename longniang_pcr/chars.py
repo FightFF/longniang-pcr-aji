@@ -5,7 +5,7 @@
   2. 角色资料头像（entries 的 wfps）：已校准的本地指纹，也可通过「更新角色资料」刷新。
   3. 「读角色」（sightings）：游戏「角色」页上每个角色现在显示的头像 + 横条上的名字。
      **横条上只有本名，不带版本**（2026-11-17 真机：凯露（夏日）的横条上写的是“凯露”），所以一个本名可能对着好几个版本——
-     哪个版本要靠头像去对资料站的头像（resolve_sightings）。只有一个版本的本名（斑比、拉姆……）直接就是全名。
+     先匹配头像，再结合本名、属性、官方职能和账号已确认的版本排除（resolve_sightings）。
 认人（identify）时三块一起看：读角色看到的头像是游戏里的原图，最准；它的全名定不下来时这张头像就先不认（宁可不认，不要认错）。
 
 名字只认“正式名单”里有的（data/characters.json 的 names + 资料站读来的）：OCR 会把“碧”读成“珀”，名单里没有就当没读出来，
@@ -17,10 +17,13 @@ from __future__ import annotations
 
 import base64
 import difflib
+import hashlib
 import json
 import re
 import shutil
+from functools import lru_cache
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 import numpy as np
@@ -133,6 +136,7 @@ class CharBook:
         self.path = Path(path) if path else None
         self.seed_path = Path(seed_path) if seed_path else None
         self.table: dict[str, Any] = dict((table or {}).get("chars") or {})
+        self.official_roles = (table or {}).get("official_roles", {})
         self.known_names: set[str] = set((table or {}).get("names") or []) | set(self.table)     # 正式名单（全名）：只认这里面有的名字
         # 实机已见、尚无面板的形态只参与识别，保留「更新角色」发现新角色的能力。
         self.known_names.update((table or {}).get("recognition_only", ()))
@@ -170,6 +174,7 @@ class CharBook:
         self.reset_note = ""                          # 读到了旧格式的库、清掉重来时，这里写一句话（给界面上说一声）
         self._bases: tuple[int, dict[str, list[str]]] = (-1, {})
         self.seed_revision: int | None = None
+        self._disk_hash = None
         self._load(self.path)
         if self.seed_path is not None:
             self._refresh_seed(self.seed_path)
@@ -214,7 +219,10 @@ class CharBook:
         if not source or not source.exists():
             return
         try:
-            d = json.loads(source.read_text(encoding="utf-8"))
+            raw = source.read_bytes()
+            d = json.loads(raw)
+            if source == self.path:
+                self._disk_hash = hashlib.sha256(raw).digest()
             if d.get("version") != VERSION:           # 旧格式：里面的名字靠不住（本名当全名、几个版本混在一起、有读错的），留个备份，清掉重来
                 n = len(d.get("portraits", []))
                 if source == self.path:
@@ -268,9 +276,24 @@ class CharBook:
                  "stats": self.stats, "scan": self.scan}
             if self.seed_revision is not None:
                 d["seed_revision"] = self.seed_revision
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
-            tmp.replace(self.path)
+            payload = json.dumps(d, ensure_ascii=False, indent=1).encode()
+            with NamedTemporaryFile(dir=self.path.parent, delete=False) as out:
+                out.write(payload)
+            tmp = Path(out.name)
+            try:
+                raw = self.path.read_bytes() if self.path.exists() else None
+                if (hashlib.sha256(raw).digest() if raw is not None else None) != self._disk_hash:
+                    raise ValueError("头像库已被其他进程修改，请重新读取")
+                try:
+                    tmp.replace(self.path)
+                except PermissionError:
+                    if raw is None:
+                        raise
+                    from .alpha import _write_shared
+                    _write_shared(self.path, tmp, json.loads(raw), rolling=True)
+                self._disk_hash = hashlib.sha256(payload).digest()
+            finally:
+                tmp.unlink(missing_ok=True)
             return True
         except Exception as e:  # noqa: BLE001
             self.error = f"{type(e).__name__}: {e}"
@@ -345,6 +368,8 @@ class CharBook:
             g.setdefault("texts", {})[text] = g.setdefault("texts", {}).get(text, 0) + 1
         g["role"], g["attr"] = role or g.get("role"), attr or g.get("attr")
         self._resolve_one(g)
+        if base:
+            self._resolve_versions(base, [x for x in self.sightings if self.base_of_sighting(x) == base])
         return how
 
     def seen_of(self, base: str) -> int:
@@ -378,10 +403,7 @@ class CharBook:
         return None
 
     def _resolve_one(self, g: dict[str, Any]) -> None:
-        """这张头像的全名定不定得下来。先按属性把同一个本名的几个版本筛一遍（资料站上有每个版本的属性，角色页上读到的属性很准），然后依次：
-        黎明界里见过同一张头像（带全名）→ 资料站的头像里、剩下几个版本中最像的 → 资料站所有头像里明显最像的（横条上的字读错 / 没读出来时）
-        → 剩下的版本只有一个、角色页上这个本名（这个属性）也只看到一张。都不行就是 None。
-        （名单里只有一个版本、角色页上却看到两张不同的头像：说明名单不全，哪张是哪个版本定不了。2026-11-17 真机上银莲、厄里斯等五个就是这样。）"""
+        """先找实战和资料站的头像证据，未确定的交给同名组统一排除。"""
         base = self.base_of_sighting(g)
         fp, attr = g["fp"], g.get("attr")
         name, via = None, ""
@@ -391,8 +413,6 @@ class CharBook:
         by_attr = bool(attr) and bool(cands) and all(c in self.attrs for c in cands)
         if by_attr and any(self.attrs[c] == attr for c in cands):
             cands = [c for c in cands if self.attrs[c] == attr]
-        else:
-            by_attr = False
         if top[0] >= SAME:
             name, via = top[1], "seen"
         score = 0.0
@@ -406,11 +426,58 @@ class CharBook:
             n = self.reference_portrait_name(fp, attr)
             if n:
                 name, via = n, ("icon" if base and base_of(n) == base else "face")
-        if name is None and len(cands) == 1:
-            crowd = sum(1 for x in self.sightings if self.base_of_sighting(x) == base and (not by_attr or x.get("attr") == attr))
-            if crowd <= 1:
-                name, via = cands[0], ("attr" if by_attr and len(self.bases().get(base, [])) > 1 else "only")
         g["name"], g["via"], g["score"] = name, via, round(score, 3)
+
+    def _resolve_versions(self, base, group):
+        """只用本账号的确定头像占位。每次重算推断结果，避免扫描顺序影响排除。"""
+        versions = set(self.bases().get(base, ()))
+        confirmed = ("seen", "icon", "face")
+        pending = []
+        for g in group:
+            if g.get("via") not in confirmed:
+                g["name"], g["via"] = None, ""
+                pending.append(g)
+        if not pending:
+            return
+        taken = [g["name"] for g in self.sightings
+                 if g.get("via") in confirmed and g["name"] in versions]
+        if len(set(taken)) != len(taken) or len(taken) + len(pending) > len(versions):
+            return
+        choices = []
+        for g in pending:
+            # 缺字段的版本仍可能匹配，不能因为资料不全就排除。
+            attr, role = g.get("attr"), g.get("role")
+            by_attr = {n for n in versions if not attr or not self.attrs.get(n) or self.attrs[n] == attr}
+            candidates = {n for n in by_attr if not role or not self.official_roles.get(n)
+                          or self.official_roles[n] == role}
+            # 不能把唯一缺资料的版本当作唯一匹配（例如只有名字的新角色）。
+            if attr and any(self.attrs.get(n) for n in versions) and not any(self.attrs.get(n) for n in by_attr):
+                return
+            if role and any(self.official_roles.get(n) for n in by_attr) and not any(self.official_roles.get(n) for n in candidates):
+                return
+            via = ("only" if len(versions) == 1 else "attr" if len(by_attr) == 1
+                   else "role" if len(candidates) == 1 else "exclude")
+            choices.append((g, candidates.difference(taken), via))
+
+        # 同一版本只能分给一个头像。只有所有合法分配都一致时才写入。
+        choices.sort(key=lambda item: len(item[1]))
+        possible = [set() for _ in choices]
+
+        @lru_cache(None)
+        def match(i, used):
+            if i == len(choices):
+                return True
+            found = False
+            for name in choices[i][1] - used:
+                if match(i + 1, used | {name}):
+                    possible[i].add(name)
+                    found = True
+            return found
+
+        if match(0, frozenset()):
+            for (g, _, via), names in zip(choices, possible):
+                if len(names) == 1:
+                    g["name"], g["via"] = next(iter(names)), via
 
     def resolve_sightings(self) -> dict[str, Any]:
         """把「读角色」看到的每张头像的全名重新定一遍（名单更新了、资料站的头像对上了以后都要重算）。
@@ -422,9 +489,15 @@ class CharBook:
             b = self.base_of_sighting(g)
             count[b] = count.get(b, 0) + 1
         out["short"] = sorted(b for b, n in count.items() if b and n > len(self.bases().get(b, [])))     # 看到的版本比名单里的多：名单不全
+        groups = {}
+        for g in self.sightings:
+            self._resolve_one(g)
+            if base := self.base_of_sighting(g):
+                groups.setdefault(base, []).append(g)
+        for base, group in groups.items():
+            self._resolve_versions(base, group)
         for g in self.sightings:
             base = self.base_of_sighting(g)
-            self._resolve_one(g)
             out["via"][g["via"] or "none"] = out["via"].get(g["via"] or "none", 0) + 1
             if g["name"]:
                 out["named"] += 1
@@ -669,6 +742,9 @@ def load_table(data_dir: Path) -> dict[str, Any]:
         d = json.loads((Path(data_dir) / "characters.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {"chars": {}}
+    tags = Path(data_dir) / "ability_tags.json"
+    if tags.is_file():
+        d["official_roles"] = json.loads(tags.read_text(encoding="utf-8")).get("official_roles", {})
     exclusions = Path(data_dir) / "labyrinth_mark_exclusions.json"
     if exclusions.is_file():
         excluded_ids = json.loads(exclusions.read_text(encoding="utf-8"))["excluded_units"]

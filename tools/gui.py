@@ -23,6 +23,8 @@ import time
 import urllib.parse
 import urllib.request
 from collections.abc import Iterable
+from contextlib import contextmanager
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -122,8 +124,14 @@ def build_cmd(key: str, items: dict[str, tuple], opts: dict[str, Any], python: s
     if key == IMPORT_XLN:
         return [python, str(TOOLS / "import_xinlongniang.py")]
     cmd = [python, str(TOOLS / items[key][0])]
-    if key == "16" and opts.get("growth_only") is True:
+    if key == "16" and opts.get("scan_mode") in ("resume", "repair"):
+        cmd.append("--" + opts["scan_mode"])
+    elif key == "16" and opts.get("alpha_only") is True:
+        cmd.append("--alpha-only")
+    elif key == "16" and opts.get("growth_only") is True:
         cmd.append("--growth-only")
+    elif key == "16" and opts.get("reparse") is True:
+        cmd.append("--reparse")
     if key == FIRST_RUN and opts.get("skip") is True:      # “已经弄好了，不再显示”：只记一笔，什么都不做
         cmd.append("--skip")
     if key == "15":
@@ -512,8 +520,14 @@ class Launcher:
             if opts.get("spend") is True:
                 return False, "「循环采集」和「使用门票」只能选一个。"
             name = "黎明界迷宫 · 循环采集"
-        if key == "16" and opts and opts.get("growth_only") is True:
+        if key == "16" and opts and opts.get("scan_mode") in ("resume", "repair"):
+            name = "继续上次扫描" if opts["scan_mode"] == "resume" else "补采未确认项"
+        elif key == "16" and opts and opts.get("alpha_only") is True:
+            name = "采集阿尔法"
+        elif key == "16" and opts and opts.get("growth_only") is True:
             name = "单独采集强化"
+        elif key == "16" and opts and opts.get("reparse") is True:
+            name = "重新解析角色版本"
         if opts and key in OPTIONS:
             self.save_prefs(key, opts)
         return self.start_cmd(name, build_cmd(key, self.items, opts or {}, self.python), key)
@@ -858,6 +872,11 @@ details.runs{margin:2px 0 8px}details.runs>summary{cursor:pointer;font-size:12px
 #opening-open{margin-left:auto;flex:none}
 #opening-dialog label{display:flex;align-items:center;gap:8px;margin:7px 0}
 #opening-dialog select{font:inherit;min-width:0;max-width:75%}
+#replay-dialog{width:95vw;height:92vh;padding:10px;border:0;border-radius:12px;color:var(--ink)}
+#replay-dialog::backdrop{background:rgba(30,42,78,.45)}
+#replay-dialog>div{display:flex;align-items:center;gap:7px;height:40px}
+#replay-run{flex:1;min-width:0;font:inherit}
+#replay-frame{border:0;width:100%;height:calc(100% - 44px)}
 .rolerow+.rolerow{margin-top:7px}
 </style></head><body>
 <header><img id="logo" alt="" onerror="this.style.display='none'"><div class="ttl"><b>__APP_NAME__</b> <small style="color:var(--ink2);font-size:10px">V__VERSION__</small></div>
@@ -868,10 +887,20 @@ details.runs{margin:2px 0 8px}details.runs>summary{cursor:pointer;font-size:12px
  <button id="bstop" class="stop" style="display:none" onclick="stop(false)">停止</button>
  <button id="bforce" class="force" style="display:none" onclick="stop(true)">强制结束</button>
  <button id="bdetail" onclick="detail()" title="看这一项一步一步干了什么；再点一下回来">输出 ▸</button></div>
+<dialog id="replay-dialog" aria-label="决策回放">
+ <div><select id="replay-run" aria-label="运行记录" onchange="loadReplay()"></select>
+ <button onclick="openReplay()">刷新</button><button onclick="$('replay-dialog').close()">关闭</button></div>
+ <iframe id="replay-frame" sandbox="allow-scripts" title="决策时间线"></iframe>
+</dialog>
 <div id="chips"></div>
 <div id="ask"><div id="askq"></div><div id="askrow"><span id="askbtns"></span>
  <input id="inp" placeholder="在这里填你的回答，按回车" onkeydown="if(event.key==='Enter')send()"><button id="asksend" onclick="send()">确定</button></div></div>
-<main><div id="left"><div id="first" class="card" style="display:none"></div><div id="hero" class="card" style="display:none"></div><details id="stats" class="card"><summary>统计<small id="statsn"></small></summary><div id="statsbody" class="note"></div></details>
+<main><div id="left"><div id="first" class="card" style="display:none"></div><div id="hero" class="card" style="display:none"></div><details id="stats" class="card"><summary>统计<small id="statsn"></small></summary>
+ <div class="gorow note">
+  <button id="breplay" type="button" class="ghost" onclick="openReplay()">决策回放</button>
+  <span>看看每局用了哪些阵容、选了哪些遗物、买了什么。</span>
+ </div>
+ <div id="statsbody" class="note"></div></details>
 <details id="more" class="card"><summary>其他</summary><div id="grid"></div>
  <section id="mzq-resources"><h2>MZQ 资源</h2><div id="mzq-resource-status" class="note" role="status"></div>
   <div class="gorow">
@@ -920,6 +949,29 @@ async function api(path, body){
   return r.json();
 }
 function esc(s){return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+let replaySeq = 0;
+async function openReplay(){
+  const dlg=$('replay-dialog'), sel=$('replay-run'), previous=sel.value, seq=++replaySeq;
+  if (!dlg.open) dlg.showModal();
+  $('replay-frame').srcdoc='正在读取运行记录…';
+  try {
+    const list=await api('/api/replays');
+    if (seq!==replaySeq) return;
+    sel.replaceChildren(...list.map(id=>new Option(id,id)));
+    if(list.includes(previous)) sel.value=previous;
+    await loadReplay();
+  } catch(e){ if(seq===replaySeq) $('replay-frame').srcdoc='读取记录失败，请刷新。'; }
+}
+async function loadReplay(){
+  const id=$('replay-run').value, frame=$('replay-frame'), seq=++replaySeq;
+  frame.srcdoc=id?'正在整理决策…':'暂无运行记录。';
+  if(!id) return;
+  try {
+    const res=await api('/api/replay?run='+encodeURIComponent(id));
+    if(seq===replaySeq) frame.srcdoc=res.html || '运行记录已不可用，请刷新。';
+  } catch(e){ if(seq===replaySeq) frame.srcdoc='加载失败，请刷新。'; }
+}
+$('replay-dialog').onclose=()=>{++replaySeq; $('replay-frame').srcdoc='';};
 let openingState = null, openingLoad = 0;
 async function openOpening(){
   const dialog = $('opening-dialog'), controls = $('opening-controls'), save = $('opening-save');
@@ -1037,7 +1089,11 @@ const BRIEF = {       // 「其他」里的每一项：按钮右边一句话（�
   '8': '变回刚下载时的样子，首次设置重来',
 };
 function itemHtml(it){
-  const growth = it.key === '16' ? '<div class="rolerow"><button data-key="16" onclick="run(\'16\', true)">单独采集强化</button><span class="desc">从游戏的「角色一览」或「公主骑士强化」开始</span></div>' : '';
+  const growth = it.key === '16' ? '<div class="rolerow"><button data-key="16" onclick="run(\'16\', true)">单独采集强化</button><span class="desc">从游戏的「角色一览」或「公主骑士强化」开始</span></div>'
+    + '<div class="rolerow"><button data-key="16" onclick="run(\'16\', false, false, true)">采集阿尔法</button><span class="desc">从黎明界迷宫首页或阿尔法页开始，横向采集已点满的节点树</span></div>'
+    + '<div class="rolerow"><button data-key="16" onclick="run(\'16\', false, false, false, \'resume\')">继续上次扫描</button><span class="desc">角色扫完自动采集练度，练度中断时直接续采强化</span></div>'
+    + '<div class="rolerow"><button data-key="16" onclick="run(\'16\', false, false, false, \'repair\')">补采未确认项</button><span class="desc">从角色一览查找，全名或专武未确认的角色才重读</span></div>'
+    + '<div class="rolerow"><button data-key="16" onclick="run(\'16\', false, true)">重新解析角色版本</button><span class="desc">使用已有扫描记录，无需启动游戏</span></div>' : '';
   return '<div class="item"><div class="rolerow"><button data-key="' + it.key + '" onclick="run(\'' + it.key + '\')" title="' + esc(it.desc) + '">' + esc(it.title) + '</button><span class="desc">' + esc(BRIEF[it.key]) + '</span></div>' + growth + '</div>';
 }
 function drawFirst(){
@@ -1152,13 +1208,15 @@ async function checkRelease(manual){
   if (button.disabled) return;
   button.disabled = true;
   try {
-    const info = await api('/api/release');
+    const info = await api(manual ? '/api/release?notes=1' : '/api/release');
     button.textContent = info.tag ? '更新至 ' + info.tag : '检查更新';
     const automatic = !manual && info.ok && info.tag && autoInstall && !running && !gone;
     if (!manual && !automatic) return;
-    if (!info.ok || !info.tag) return await tellBox(info.msg || '暂无可安装的新版本。');
-    if (running) return await tellBox('请等待当前任务结束。');
-    if (!automatic && !await askBox('从 GitHub 下载阿吉版 ' + info.tag + '？校验后自动备份、安装并重新打开界面。保留设置、账号和运行记录。')) return;
+    if (!info.ok) return await tellBox(info.msg || '暂时无法检查更新。');
+    const notes = '\n\n更新说明\n' + (info.notes || '暂未获取到更新说明。');
+    if (!info.tag) return await tellBox('暂无可安装的新版本。' + notes);
+    if (running) return await tellBox('发现 ' + info.tag + '，请等待当前任务结束后再更新。' + notes);
+    if (!automatic && !await askBox('从 GitHub 下载阿吉版 ' + info.tag + '？校验后自动备份、安装并重新打开界面。保留设置、账号和运行记录。' + notes)) return;
     const result = await api('/api/run', {key:'upgrade', opts:{tag:info.tag}});
     if (!result.ok) await tellBox(result.msg);
     else if (!$('log').offsetHeight) detail(true);
@@ -1166,7 +1224,7 @@ async function checkRelease(manual){
     if (manual) await tellBox('暂时无法检查更新。');
   } finally { button.disabled = false; }
 }
-async function run(key, growthOnly = false){
+async function run(key, growthOnly = false, reparse = false, alphaOnly = false, scanMode = ''){
   const updatesMzq = key === 'mzq_import' || key === 'mzq_download' || key === 'mzq_download_db';
   if (key === 'mzq_import' && !await askBox('从项目「导入」文件夹读取 MZQ 压缩包或解压目录。\n\n导入目录：' + mzqStatus.import_dir +
       '\n安装目录：' + mzqStatus.target_dir + '\n\n确定导入吗？')) return;
@@ -1178,9 +1236,12 @@ async function run(key, growthOnly = false){
   if (key === 'mzq_download_db' && !await askBox('需要已下载或导入官方 MZQ。缺少 rainbow.json 时会从 GitHub 下载，'
       + '随后临时启动本地官方 MZQ 服务器下载国服 .db 数据库。\n\n确定下载吗？')) return;
   if (key === 'import_xln' && !await askBox('从项目「导入」文件夹读取新龙娘 account.json，转换为本地练度和公主骑士强化。'
-      + '会保留原有基础头像指纹，并自动备份旧文件。\n\n确定导入吗？')) return;
+      + '校验通过后保留原有基础头像指纹，并自动备份旧文件。校验失败不会覆盖旧档，请改用「扫描角色」。\n\n确定导入吗？')) return;
   const opts = {}, it = find(key);
+  if (key === '16' && scanMode) opts.scan_mode = scanMode;
+  if (key === '16' && alphaOnly) opts.alpha_only = true;
   if (key === '16' && growthOnly) opts.growth_only = true;
+  if (key === '16' && reparse) opts.reparse = true;
   if (it) for (const o of it.opts){
     const el = $('o_' + key + '_' + o.name);
     if (!el) continue;
@@ -1294,7 +1355,7 @@ async function loadStats(){          // 统计：各公会的成绩（在上）�
       runs.map((r, i) => '<details' + (i === 0 ? ' open' : '') + '><summary>' + esc(r.when) + '　' + esc(r.head) + '</summary><pre>' + esc(r.text) + '</pre></details>').join('') +
       '</div></details>';
   }
-  $('statsbody').innerHTML = h || '还没有数据：跑完一局这里就有运行记录；走到最终首领跟前算过分，这里就有各公会的成绩。';
+  $('statsbody').innerHTML = h || '跑完一局后，这里会显示运行记录。到达最终首领并完成估分后，还能看到各公会的成绩。';
   $('statsn').textContent = '';
 }
 let wasRunning = false;
@@ -1372,6 +1433,8 @@ class Server:
         self.bye = 0.0                      # 界面窗口说“我要关了”的时刻（刷新页面也会说一声，所以还要看之后有没有再来问）
         self.quit = threading.Event()
         self.exiting = False
+        self._close_lock = threading.Lock()
+        self._closed = False
         outer = self
 
         class H(BaseHTTPRequestHandler):
@@ -1409,12 +1472,16 @@ class Server:
                 elif path == "/api/release":
                     la = outer.launcher
                     try:
-                        best = update.available(la.root, update.Net(timeout=6))
+                        net = update.Net(timeout=6)
+                        best = update.available(la.root, net)
                         with la.lock:
                             if not la.running() or la.job.key != UPGRADE:
                                 la.update_tag = best[1] if best else None
                             tag = la.update_tag
-                        self._json({"ok": True, "tag": tag})
+                        result = {"ok": True, "tag": tag}
+                        if q.get("notes") == ["1"]:
+                            result["notes"] = update.preview_notes(la.root, net, tag)
+                        self._json(result)
                     except (update.UpdateError, OSError) as exc:
                         self._json({"ok": False, "msg": str(exc)})
                 elif path == "/api/menu":
@@ -1429,6 +1496,21 @@ class Server:
                                 "mzq": mzq_manager.check_status(outer.launcher.root)})
                 elif path == "/api/mzq":
                     self._json(mzq_manager.check_status(outer.launcher.root))
+                elif path in ("/api/replays", "/api/replay"):
+                    from longniang_pcr.decision_replay import runs, snapshot
+                    from tools.decision_replay import render
+                    try:
+                        files = runs(outer.launcher.root)
+                        if path == "/api/replays":
+                            self._json(list(files))
+                            return
+                        selected = files.get(q.get("run", [""])[0])
+                        if selected is None:
+                            self._json({}, 404)
+                            return
+                        self._json({"html": render(snapshot(selected))})
+                    except (ValueError, OSError):
+                        self._json({}, 422)
                 elif path == "/api/stats":
                     self._json(stats(outer.launcher.root))
                 elif path == "/api/openings":
@@ -1442,7 +1524,7 @@ class Server:
                     except (OSError, ValueError) as exc:
                         self._json({"ok": False, "msg": f"无法读取职能强化：{exc}"}, 400)
                 elif path == "/api/ping":
-                    self._json({"ok": True, "app": "longniang-pcr"})
+                    self._json({"ok": True, "app": "longniang-pcr", "closing": outer.launcher.closing})
                 elif path == "/logo.png":
                     try:
                         self._send(200, LOGO.read_bytes(), "image/png")
@@ -1498,6 +1580,8 @@ class Server:
                     with la.lock:
                         la.closing = outer.exiting = True
                     try:
+                        # 当前连接仍可回复。先回收任务、MZQ 和监听端口，再允许窗口关闭。
+                        outer.close()
                         self._json({"ok": True, "msg": ""})
                     finally:
                         outer.quit.set()
@@ -1520,18 +1604,22 @@ class Server:
         self.url = f"http://127.0.0.1:{self.port}/?t={self.token}"
 
     def serve(self) -> None:
-        threading.Thread(target=self.httpd.serve_forever, name="gui-http", daemon=True).start()
+        threading.Thread(target=self.httpd.serve_forever, args=(0.05,), name="gui-http", daemon=True).start()
 
     def window_closed(self) -> bool:
         """界面窗口是不是真的关了：它说过要关，之后 4 秒多都没再来问过。"""
         return bool(self.bye) and time.time() - self.bye > 4.0 and self.last_poll < self.bye
 
     def close(self, wait: float = STOP_WAIT_S) -> None:
-        try:
-            self.launcher.shutdown_all(wait)
-        finally:
-            self.httpd.shutdown()
-            self.httpd.server_close()
+        with self._close_lock:
+            if self._closed:
+                return
+            try:
+                self.launcher.shutdown_all(wait)
+            finally:
+                self.httpd.shutdown()
+                self.httpd.server_close()
+                self._closed = True
 
 
 WINDOW_SIZE = (440, 620)      # 逻辑像素
@@ -1606,15 +1694,40 @@ def lock_path() -> Path:
 def running_instance(path: Path | None = None) -> str:
     """已经有一个界面后台在跑的话，返回它的地址；没有返回空串。"""
     path = path or lock_path()
-    try:
-        d = json.loads(path.read_text(encoding="utf-8"))
-        url = f"http://127.0.0.1:{int(d['port'])}/api/ping?t={urllib.parse.quote(str(d['token']))}"
-        with urllib.request.urlopen(url, timeout=1.0) as r:          # noqa: S310  只连本机
-            if json.loads(r.read()).get("app") == "longniang-pcr":
+    deadline = time.monotonic() + 60
+    while True:
+        try:
+            d = json.loads(path.read_text(encoding="utf-8"))
+            url = f"http://127.0.0.1:{int(d['port'])}/api/ping?t={urllib.parse.quote(str(d['token']))}"
+            with urllib.request.urlopen(url, timeout=1.0) as r:          # noqa: S310  只连本机
+                state = json.loads(r.read())
+            if state.get("app") != "longniang-pcr":
+                return ""
+            if not state.get("closing"):
                 return f"http://127.0.0.1:{int(d['port'])}/?t={d['token']}"
-    except Exception:  # noqa: BLE001  文件没有、读不了、连不上，都是“没有在跑的”
-        pass
-    return ""
+        except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError):
+            return ""
+        if time.monotonic() >= deadline:
+            raise RuntimeError("上一个龙娘后台仍在退出，请等任务或程序更新结束。")
+        time.sleep(0.1)
+
+
+@contextmanager
+def _instance_guard():
+    """连续双击时，串行检查、登记与删除后台地址。进程退出时系统释放文件锁。"""
+    if sys.platform != "win32":
+        yield
+        return
+    import msvcrt
+    path = lock_path().with_suffix(".lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as guard:
+        guard.seek(0)
+        msvcrt.locking(guard.fileno(), msvcrt.LK_LOCK, 1)
+        try:
+            yield
+        finally:
+            msvcrt.locking(guard.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 def write_lock(srv: "Server", path: Path | None = None) -> None:
@@ -1683,17 +1796,19 @@ def _auto_cleanup(root: Path) -> None:
 
 
 def main(items: dict[str, tuple], extra: dict[str, tuple], release: bool = False, windowless: bool = False) -> int:
-    url = running_instance()
+    with _instance_guard():
+        url = running_instance()
+        if not url:
+            srv = Server(Launcher(items, extra, release))
+            srv.serve()
+            write_lock(srv)
     if url:                                          # 已经开着：再给它开一个窗口就行
         open_window(url)
         return 0
-    srv = Server(Launcher(items, extra, release))
-    srv.serve()
     try:
         threading.Thread(target=_auto_cleanup, args=(srv.launcher.root,), name="gui-auto-cleanup", daemon=True).start()
     except RuntimeError:
         pass
-    write_lock(srv)
     how = open_window(srv.url)
     print("")
     print("  图形界面已经打开" + (f"（{how}）" if how else "失败了，请自己用浏览器打开下面的地址") + "。")
@@ -1704,7 +1819,8 @@ def main(items: dict[str, tuple], extra: dict[str, tuple], release: bool = False
         try:
             srv.close(0)
         finally:
-            clear_lock(srv)
+            with _instance_guard():
+                clear_lock(srv)
         raise RuntimeError("没能打开界面窗口（没找到 Edge / Chrome，默认浏览器也没打开）")
     srv.last_poll = time.time()
     try:
@@ -1713,7 +1829,8 @@ def main(items: dict[str, tuple], extra: dict[str, tuple], release: bool = False
         try:
             srv.close()
         finally:
-            clear_lock(srv)
+            with _instance_guard():
+                clear_lock(srv)
             if srv.exiting:
                 close_app_windows(srv.port)
     if srv.launcher.restart and not srv.exiting:      # 清除测试分支记录后重新打开界面

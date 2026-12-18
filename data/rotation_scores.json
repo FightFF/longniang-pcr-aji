@@ -3,7 +3,8 @@
     "model": "cn-gold5-neutral-mastery-action-timing-ub-log-alpha-hit-crit-status",
     "battle.json": "f7329aa23ca024a020e7c76eee4d71211aa8158d38abdbf9f1c025523d067568",
     "ability_tags.json": "da80f0f5d21a5c826b0dfbfff380ab686ac403f79bfe2245c9e5ce0423723857",
-    "battle_timing.json": "3ce982bc1164cb95c780e859e02c578282e4cb0d4d22b0225b262669252ed19c"
+    "battle_timing.json": "3ce982bc1164cb95c780e859e02c578282e4cb0d4d22b0225b262669252ed19c",
+    "battle_summons.json": "a6bcde3d8a9ada26b320b0b32e5c0b8b684369746aad3773a1a489581471be7b"
   },
   "scores": {
     "亚里莎": {

@@ -173,7 +173,22 @@ def _card(book: PageBook, norm: np.ndarray, cx: int, cy: int, **kw) -> Card:
     return Card(cx, cy, role, attr, role_s=rs, attr_s=as_, fp=fingerprint(norm, cx, cy), **kw)
 
 
-def list_cards(book: PageBook, img: np.ndarray) -> list[Card]:
+def _portrait_rows(norm: np.ndarray):
+    """等级文字轮换消失时，用完整卡框定位行。只返回名单八列内的方框。"""
+    top = 145
+    mask = (norm[top:LIST_BOTTOM].min(axis=2) < 215).astype(np.uint8)
+    for outline in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        x, y, w, h = cv2.boundingRect(outline)
+        if not (126 <= w <= 135 and 126 <= h <= 135 and 0 < y < LIST_BOTTOM - top - h
+                and cv2.contourArea(outline) > .85 * w * h):
+            continue
+        col = round((x + w // 2 - PICK_X0) / PICK_DX)
+        cx = PICK_X0 + col * PICK_DX
+        if 0 <= col < COLS and abs(x + w // 2 - cx) <= 4:
+            yield cx, top + y + h // 2 + 1
+
+
+def list_cards(book: PageBook, img: np.ndarray, recover_rows: bool = False) -> list[Card]:
     """「队伍编组」名单里现在看得见的角色卡（普通战斗和首领战通用）。
 
     不按固定格子找，而是找每张卡左上角的“等级”两个字——名单被滑动过也照样对得上。
@@ -198,6 +213,13 @@ def list_cards(book: PageBook, img: np.ndarray) -> list[Card]:
         if cy + 62 > LIST_BOTTOM + 4 or cy - 50 < 0:           # 下半截被成员栏挡住：图标看不见，也点不准
             continue
         found.append(make(cx, cy))
+    if recover_rows:
+        for cx, cy in _portrait_rows(norm):
+            if any(abs(c.cy - cy) <= 6 for c in found):
+                continue
+            anchor = make(cx, cy)
+            if anchor.attr is not None and anchor.role is not None:
+                found.append(anchor)
     # “等级”两个字偶尔会漏认一张（压在很亮的头像上时）：同一行的其他列上如果确实有一张读得出图标的卡，补上
     for cy in sorted({c.cy for c in found}):
         row = [c for c in found if abs(c.cy - cy) <= 3]

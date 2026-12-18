@@ -20,6 +20,7 @@ TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
 REPO = "FightFF/longniang-pcr-aji"
 API = "https://api.github.com"
+MANIFEST = f"https://raw.githubusercontent.com/{REPO}/main/latest.json"
 UA = "longniang-pcr-updater"
 EXE = "龙娘pcr.exe"
 NEED = (EXE, "longniang_pcr/__init__.py", "tools/menu.py", "tools/gui.py", "tools/update.py")     # 新版本的包里一定要有的
@@ -27,6 +28,17 @@ MODEL = "data/learned/journey-independent.zip"
 CATALOG = "docs/alpha-cn-v1.json"
 NEED += (MODEL, CATALOG, "longniang_pcr/alpha.py", "longniang_pcr/alpha_combat.py",
          "reference-data/lab-mark-cn.db.gz", "reference-data/mzq-profiles.json", "data/characters.json")
+NEED_203 = (
+    "longniang_pcr/flows/walk.py", "longniang_pcr/economy.py", "longniang_pcr/journey_mark.py",
+    "longniang_pcr/journey_combined.py", "longniang_pcr/journey_inputs.py", "longniang_pcr/journey_policy.py",
+    "longniang_pcr/relic_shop.py", "longniang_pcr/relic_shadow.py", "longniang_pcr/shopplan.py",
+    "longniang_pcr/shop_audit.py", "longniang_pcr/decision_replay.py", "tools/decision_replay.py",
+    "tools/ability_lab/run.py", "tools/ability_lab/panel.py", "tools/ability_lab/runtime/longniang_pcr/abilities.py",
+    "tools/ability_lab/runtime/longniang_pcr/ability_preview.py", "data/character_portraits.json",
+    "data/relic_progress.json", "data/ability_tags.json", "data/rotation_scores.json",
+    "assets/pages/pages.json", "assets/pages/templates.npz", "data/relics.json",
+    "data/battle.json", "data/ability_loan_scores.json", "tools/walk.py",
+)
 DIRS = ("longniang_pcr", "tools", "assets", "data", "reference-data")       # 这几个文件夹里随版本发的文件会被换
 SKIP = ("tools/dev/", "data/learned/")                    # 这些是你的 / 开发用的，不动
 ONLY_IF_MISSING = ("config/settings.json",)               # 你可能改过：只在没有的时候补一份
@@ -93,7 +105,8 @@ class Net:
     def open(self, url: str) -> Any:
         if not self.allow(url):
             raise UpdateError(f"不是 GitHub 的地址，不去：{url}")
-        req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/vnd.github+json"})
+        accept = "application/vnd.github+json" if url.startswith(self.api + "/") else "*/*"
+        req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": accept})
         try:
             return self.opener.open(req, timeout=self.timeout)
         except urllib.error.HTTPError as e:
@@ -101,7 +114,7 @@ class Net:
                 raise UpdateError(f"GitHub 上没找到（{REPO}）：仓库还没建好、不是公开的，或者这个版本被撤掉了") from None
             limited = e.code == 429 or (e.code == 403 and (e.headers.get("x-ratelimit-remaining") == "0" or e.headers.get("retry-after")))
             if limited:
-                raise UpdateError("GitHub 说查得太频繁了（没登录的每小时只能查 60 次），过一会儿再点") from None
+                raise UpdateError("GitHub 暂时限制访问，请稍后再试") from None
             raise UpdateError(f"GitHub 回的是 {e.code} {e.reason}（要是开着代理或者在公司 / 学校的网络里，可能是被它拦了）") from None
         except UpdateError:
             raise
@@ -112,8 +125,12 @@ class Net:
     def json(self, url: str) -> Any:
         with self.open(url) as r:
             try:
-                return json.loads(r.read(8 << 20).decode("utf-8"))
-            except (ValueError, OSError) as e:
+                limit = 4096 if url == MANIFEST else 8 << 20
+                raw = r.read(limit + 1)
+                if len(raw) > limit:
+                    raise UpdateError("GitHub 返回的版本信息过大")
+                return json.loads(raw.decode("utf-8"))
+            except (ValueError, OSError, http.client.HTTPException, RecursionError) as e:
                 raise UpdateError(f"GitHub 回的东西看不懂（{e}）") from None
 
     def download(self, url: str, dst: Path, progress: Callable[[int, int], None] | None = None) -> int:
@@ -145,7 +162,80 @@ class Net:
         return done
 
 
+def package_name(tag: str) -> str:
+    # 2.0.2 及以前的正式附件名包含完整标签。
+    version = parse_version(tag)
+    if version and version >= (2, 0, 3):
+        tag = tag.removesuffix("-aji")
+    return f"longniang-pcr-aji-{tag}.zip"
+
+
+def manifest_release(data):
+    if not isinstance(data, dict) or set(data) not in ({"tag", "sha256"}, {"tag", "sha256", "delta"}):
+        raise UpdateError("版本清单格式异常")
+    tag, digest = data["tag"], data["sha256"]
+    if not isinstance(tag, str) or not re.fullmatch(r"v[0-9]{1,6}(?:\.[0-9]{1,6}){2}-aji", tag):
+        raise UpdateError("版本清单标签异常")
+    if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+        raise UpdateError("版本清单 SHA-256 异常")
+    url = f"https://github.com/{REPO}/releases/download/{tag}/{package_name(tag)}"
+    return parse_version(tag), tag, url, digest
+
+
+def delta_name(base: str, tag: str) -> str:
+    return f"patch-{base.removesuffix('-aji')}-to-{tag.removesuffix('-aji')}.zip"
+
+
+def delta_offer(data, release, current):
+    delta = data.get("delta")
+    if not isinstance(delta, dict) or set(delta) != {"from", "sha256"}:
+        return None
+    base, digest = delta["from"], delta["sha256"]
+    if (base != "v" + current or not re.fullmatch(r"v[0-9]{1,6}(?:\.[0-9]{1,6}){2}-aji", base)
+            or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)):
+        return None
+    _, tag, url, _ = release
+    return url.rsplit("/", 1)[0] + "/" + delta_name(base, tag), digest
+
+
+def _lookup(net: Net, current: str):
+    # 从 2.0.3 起正式包直接发布在 Releases，main 可能没有 latest.json。
+    have = parse_version(current)
+    api_error = None
+    if have and have >= (2, 0, 3):
+        try:
+            best = latest_api(net)
+        except UpdateError as exc:
+            api_error = exc
+        else:
+            if best:
+                if best[0] > have:
+                    try:
+                        data = net.json(MANIFEST)
+                        if manifest_release(data) == best:
+                            return best, delta_offer(data, best, current)
+                    except UpdateError:
+                        pass  # 清单不可用时仍可校验完整包
+                return best, None
+            api_error = UpdateError("没有可验证的正式发布包")
+    try:
+        data = net.json(MANIFEST)
+        release = manifest_release(data)
+        return release, delta_offer(data, release, current)
+    except UpdateError as error:
+        if api_error:
+            raise UpdateError(f"发布查询失败（{api_error}），静态版本清单读取失败（{error}）") from error
+        try:
+            return latest_api(net), None
+        except UpdateError as fallback:
+            raise UpdateError(f"静态版本清单读取失败（{error}），备用查询失败（{fallback}）") from fallback
+
+
 def latest(net: Net):
+    return _lookup(net, "")[0]
+
+
+def latest_api(net: Net):
     releases = net.json(f"{net.api}/repos/{REPO}/releases?per_page=30")
     if not isinstance(releases, list):
         raise UpdateError("发布信息格式异常")
@@ -157,7 +247,7 @@ def latest(net: Net):
         version = parse_version(tag)
         if not version or not tag.startswith("v") or not tag.endswith("-aji"):
             continue
-        filename = f"longniang-pcr-aji-{tag}.zip"
+        filename = package_name(tag)
         url = f"https://github.com/{REPO}/releases/download/{tag}/{filename}"
         for asset in release.get("assets") or []:
             if not isinstance(asset, dict) or asset.get("name") != filename or asset.get("browser_download_url") != url:
@@ -171,10 +261,11 @@ def latest(net: Net):
 
 
 def available(root: Path, net: Net):
-    have = parse_version(local_version(root))
+    current = local_version(root)
+    have = parse_version(current)
     if have is None:
         raise UpdateError("无法识别本地版本")
-    best = latest(net)
+    best, _ = _lookup(net, current)
     return best if best and best[0] > have else None
 
 
@@ -196,7 +287,10 @@ def entry_name(info: zipfile.ZipInfo) -> str:
     return name.replace("\\", "/")
 
 
-def unpack(zip_path: Path, dst: Path) -> Path:
+REUSE = b"reuse-sha256:"
+
+
+def unpack(zip_path: Path, dst: Path, *, base: Path | None = None) -> Path:
     """解压到 dst，返回里面工具所在的那一层（GitHub 的压缩包外面套着一层文件夹）。"""
     try:
         zf = zipfile.ZipFile(zip_path)
@@ -209,6 +303,7 @@ def unpack(zip_path: Path, dst: Path) -> Path:
         if zf.testzip() is not None:
             raise UpdateError("压缩包是坏的（下载出了错），再点一次试试")
         seen = set()
+        expanded = sum(i.file_size for i in infos)
         for info in infos:
             name = entry_name(info)
             if name.endswith("/") or (info.external_attr >> 16) & 0o170000 == 0o120000:      # 文件夹；符号链接不要
@@ -221,6 +316,22 @@ def unpack(zip_path: Path, dst: Path) -> Path:
             seen.add(name.casefold())
             target = dst.joinpath(*parts)
             target.parent.mkdir(parents=True, exist_ok=True)
+            # 差异包保留完整目录树，未改文件用空条目和摘要表示。
+            if info.comment.startswith(REUSE):
+                digest = info.comment[len(REUSE):]
+                if (base is None or len(parts) < 2 or info.file_size
+                        or not re.fullmatch(b"[0-9a-f]{64}", digest)):
+                    raise UpdateError("差异包文件标记无效")
+                source = base.joinpath(*parts[1:])
+                if not source.is_file() or not source.resolve().is_relative_to(base.resolve()):
+                    raise UpdateError(f"本地缺少基准文件 {name}")
+                expanded += source.stat().st_size
+                if expanded > MAX_UNPACK:
+                    raise UpdateError("差异包还原大小超限")
+                shutil.copyfile(source, target)
+                if entry_hash(target).encode("ascii") != digest:
+                    raise UpdateError(f"本地文件与基准版本不符 {name}")
+                continue
             with zf.open(info) as src, open(target, "wb") as out:
                 shutil.copyfileobj(src, out)
     for c in [dst] + sorted(p for p in dst.iterdir() if p.is_dir()):
@@ -231,9 +342,26 @@ def unpack(zip_path: Path, dst: Path) -> Path:
 
 def check_package(pkg: Path, want: tuple[int, ...], have: tuple[int, ...] | None) -> str:
     """换之前把新版本的包看一遍，不对就抛 UpdateError。返回包里写的版本号。"""
-    for n in NEED:
+    required = NEED + NEED_203 if want >= (2, 0, 3) else NEED
+    if want >= (2, 1):
+        required += ("longniang_pcr/journey_features.py", "docs/unit-versions.json")
+    if want >= (2, 2, 1):
+        required += ("data/unit-versions.json", "longniang_pcr/opening_future.py",
+                     "reference-data/cn-opening-index.dat")
+    for n in required:
         if not (pkg / n).is_file():
             raise UpdateError(f"新版本的包里少了 {n}，不换")
+    if want >= (2, 2, 1) and entry_hash(pkg / "data/unit-versions.json") != entry_hash(pkg / "docs/unit-versions.json"):
+        raise UpdateError("角色版本日历不一致，不换")
+    if want >= (2, 2, 1):
+        try:
+            digest = json.loads((pkg / "data/battle.json").read_bytes())["player_database_sha256"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise UpdateError("角色能力数据库版本信息无效") from exc
+        if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+            raise UpdateError("角色能力数据库摘要无效")
+        if not (pkg / f"reference-data/ability-cn-{digest[:12]}.db.gz").is_file():
+            raise UpdateError("新版本的包里少了角色能力数据库，不换")
     ver = local_version(pkg)
     v = parse_version(ver)
     if not ver.endswith("-aji") or v != want:
@@ -242,7 +370,13 @@ def check_package(pkg: Path, want: tuple[int, ...], have: tuple[int, ...] | None
         raise UpdateError("包里的版本不比现在的新，不换")
     if (pkg / EXE).read_bytes()[:2] != b"MZ":
         raise UpdateError(f"包里的 {EXE} 不是个程序，不换")
-    for py in sorted(list((pkg / "longniang_pcr").rglob("*.py")) + list((pkg / "tools").glob("*.py"))):
+    if want >= (2, 0, 3):
+        # Match the incoming model to its own client, without importing downloaded code.
+        policy = (pkg / "longniang_pcr/journey_combined.py").read_bytes()
+        digest = re.search(rb"""(?m)^RELEASE_SHA256\s*=\s*["']([0-9a-f]{64})["']""", policy)
+        if not digest or entry_hash(pkg / MODEL) != digest[1].decode("ascii"):
+            raise UpdateError("L1/L2 模型与客户端版本不匹配，不换")
+    for py in sorted(list((pkg / "longniang_pcr").rglob("*.py")) + list((pkg / "tools").rglob("*.py"))):
         try:
             compile(py.read_bytes(), str(py), "exec")
         except (SyntaxError, ValueError) as e:
@@ -259,7 +393,7 @@ def plan(pkg: Path, root: Path) -> tuple[list[str], list[str]]:
         if not p.is_file():
             continue
         rel = p.relative_to(pkg).as_posix()
-        if rel in (MODEL, CATALOG):
+        if rel in (MODEL, CATALOG, "docs/unit-versions.json"):
             pass
         elif rel.startswith(SKIP):
             continue
@@ -354,15 +488,47 @@ def notes(pkg: Path, have: tuple[int, ...] | None, limit: int = 40) -> list[str]
         lines = (pkg / "CHANGELOG.md").read_text(encoding="utf-8").splitlines()
     except OSError:
         return []
+    return _note_lines(lines, have)[:limit]
+
+
+def _note_lines(lines, have, target=None):
     out, on = [], False
+    found = False
     for ln in lines:
         if ln.startswith("## "):                  # 小标题：是“## V1.0.1（日期）”这样的才看版本，别的小标题（和它下面的字）不要
             m = re.match(r"^##\s+[vV]?([0-9]+(?:\.[0-9]+)*)", ln)
             v = parse_version(m.group(1)) if m else None
-            on = v is not None and (have is None or v > have)
+            if target is None:
+                on = v is not None and (have is None or v > have)
+            else:
+                on = v is not None and (v == target or (have is not None and have < v < target))
+                found |= v == target
         if on and ln.strip():
             out.append(ln.rstrip())
-    return out[:limit]
+    return out if target is None or found else []
+
+
+def preview_notes(root: Path, net: Net, tag: str | None) -> str:
+    """手动检查时只读目标标签的记录。没有升级时只展示本地这一版。"""
+    have = parse_version(local_version(root))
+    target = parse_version(tag) if tag else have
+    if target is None:
+        return ""
+    try:
+        if tag:
+            url = f"https://raw.githubusercontent.com/{REPO}/{tag}/CHANGELOG.md"
+            with net.open(url) as response:
+                raw = response.read(512 * 1024 + 1)
+            if len(raw) > 512 * 1024:
+                return ""
+            text = raw.decode("utf-8-sig")
+        else:
+            text = (root / "CHANGELOG.md").read_text(encoding="utf-8-sig")
+    except (UpdateError, OSError, UnicodeError, http.client.HTTPException):
+        return ""
+    lines = _note_lines(text.splitlines(), have, target)
+    return "\n".join(("\n" + ln[3:] if ln.startswith("## ") else ln).replace("**", "")
+                     for ln in lines).strip()
 
 
 # ---------- 入口 ----------
@@ -391,11 +557,13 @@ def run(args: list[str], net: Net | None = None, root: Path = ROOT, rt: Path | N
     say(f"  检查更新：去 GitHub 看有没有新版本（github.com/{REPO}）。")
     say(f"  现在这一份是 {show(cur) if cur else '没写版本号的'}。")
     try:
-        best = available(root, net)
+        if have is None:
+            raise UpdateError("无法识别本地版本")
+        best, delta = _lookup(net, cur)
     except UpdateError as e:
         say(f"  × 没查成：{e}。")
         return 1
-    if best is None:
+    if best is None or best[0] <= have:
         say("  暂无可安装的新版本。")
         return 0
     want, tag, url, digest = best
@@ -416,7 +584,6 @@ def run(args: list[str], net: Net | None = None, root: Path = ROOT, rt: Path | N
         say("  更新目录已被占用，请确认没有其他更新任务。")
         return 1
     try:
-        say("  下载中……")
         step = [0]
 
         def progress(done: int, total: int) -> None:
@@ -425,12 +592,27 @@ def run(args: list[str], net: Net | None = None, root: Path = ROOT, rt: Path | N
                 step[0] = mark
                 say(f"    已下载 {done / 1e6:.1f} MB" + (f"（{done * 100 // total}%）" if total else ""))
 
-        size = net.download(url, work / "new.zip", progress)
-        if entry_hash(work / "new.zip") != digest:
-            raise UpdateError("发布包 SHA-256 不匹配")
-        say(f"  下载好了（{size / 1e6:.1f} MB），检查一遍……")
-        pkg = unpack(work / "new.zip", work / "new")
-        ver = check_package(pkg, want, have)
+        def prepare(link, expected, *, incremental):
+            step[0] = 0
+            label = "差异包" if incremental else "完整包"
+            archive = work / ("patch.zip" if incremental else "new.zip")
+            say(f"  正在下载{label}……")
+            size = net.download(link, archive, progress)
+            if entry_hash(archive) != expected:
+                raise UpdateError(f"{label} SHA-256 不匹配")
+            say(f"  {label}下载完成（{size / 1e6:.2f} MB），正在校验……")
+            package = unpack(archive, work / archive.stem, base=root if incremental else None)
+            return package, check_package(package, want, have)
+
+        if delta:
+            try:
+                pkg, ver = prepare(*delta, incremental=True)
+            except (UpdateError, OSError, zipfile.BadZipFile, http.client.HTTPException) as exc:
+                say(f"  差异包不可用（{exc}），改用完整包。")
+                shutil.rmtree(work / "patch", ignore_errors=True)
+                delta = None
+        if not delta:
+            pkg, ver = prepare(url, digest, incremental=False)
         put, stale = plan(pkg, root)
         name, n = f"{show(cur) if cur else 'V0'}_{time.strftime('%Y%m%d-%H%M%S')}", 1
         backup = rt / "backup" / name

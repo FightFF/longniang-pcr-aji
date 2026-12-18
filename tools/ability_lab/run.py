@@ -29,7 +29,7 @@ sys.path.insert(0,str(repo))
 runtime = Path(__file__).resolve().parent / "runtime"
 sys.path.insert(0, str(runtime))
 from longniang_pcr import abilities, ability_preview, chars, recruit, relic_combat, knight
-from longniang_pcr import config, recruit_policy
+from longniang_pcr import alpha, config, recruit_policy
 if args.live_settings:
     from functools import partial
     config.load = partial(config.load, repo)
@@ -98,7 +98,7 @@ def value(names, mods, outside, cache, road, guide, *, legacy=False):
 if args.build_loans:
     table = {}
     cache = {}
-    for name in load(runtime/'data/ability_tags.json')['profiles']:
+    for name in abilities._dataset()['profiles']:
         if not data.units[name].get('loan'):
             raise ValueError(f"Missing CN labyrinth NPC template for {name}")
         table[name] = player(name, True, {}, cache)[0].abilities
@@ -112,13 +112,26 @@ if not progress:
     parser.error("scan roster is empty")
 growth_scan = load(args.account) if args.account else scan.get('account') or scan.get('scan') or {}
 account, slots = knight.merge_settings(growth_scan, knight.profile(knight.settings() if args.live_settings else {}))
+if panel_only:
+    # Match the live journey's confirmed nodes and its default for unscanned accounts.
+    snapshot_alpha = alpha.for_run(growth_scan)
+    if snapshot_alpha['status'] != 'complete':
+        raise ValueError('阿尔法记录冲突，请核对强化前置和三路合流')
+    account = {**account, 'alpha_activated_node_ids': snapshot_alpha['active_ids']}
 account_mods = {'observed_training':progress, 'observed_ex':equipment, 'knight':account, 'mastery_slots':slots}
 original = data.units.copy()
 start = perf_counter()
 with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
     db_file=Path(tmp)/'master.db'
-    raw=gzip.decompress((repo/'reference-data/lab-mark-cn.db.gz').read_bytes())
-    if hashlib.sha256(raw).hexdigest()!=load(repo/'data/battle.json')['player_database_sha256']:
+    # The account label tables and the current battle simulator can use different CN snapshots.
+    digest = load(repo/'data/battle.json')['player_database_sha256']
+    if not isinstance(digest, str) or len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest):
+        raise ValueError("Invalid battle projection digest")
+    ref = repo / 'reference-data'
+    linked = ref / f'ability-cn-{digest[:12]}.db.gz'
+    selected = linked if linked.is_file() else ref / 'lab-mark-cn.db.gz'
+    raw = gzip.decompress(selected.read_bytes())
+    if hashlib.sha256(raw).hexdigest() != digest:
         raise ValueError("CN database and battle projection do not match")
     db_file.write_bytes(raw)
     db = stack.enter_context(closing(sqlite3.connect(db_file.as_uri()+'?mode=ro',uri=True)))
@@ -152,7 +165,7 @@ with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
                     if tag not in ('d1','d3') and old is not None and after[tag] is not None and old != after[tag]}
 cache = {}
 loan_table = load(repo/'data/ability_loan_scores.json') if args.live_settings and not sources else None
-for n in load(runtime/'data/ability_tags.json')['profiles']:
+for n in abilities._dataset()['profiles']:
     if loan_table is not None and n not in progress:
         preview[n] = {'borrowed':True,'scores':loan_table[n],'rotation':None}
         continue

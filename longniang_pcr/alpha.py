@@ -6,7 +6,8 @@ import json
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from .paths import PROJECT_ROOT
+# 练度子进程会覆盖 paths.PROJECT_ROOT，节点目录始终与本模块一起发布。
+CATALOG_PATH = Path(__file__).resolve().parents[1] / "docs" / "alpha-cn-v1.json"
 
 
 def digest(obj):
@@ -16,7 +17,7 @@ def digest(obj):
 
 @lru_cache(maxsize=1)
 def catalog():
-    data = json.loads((PROJECT_ROOT / "docs/alpha-cn-v1.json").read_bytes())
+    data = json.loads(CATALOG_PATH.read_bytes())
     rows = [{k: v for k, v in row.items() if k not in ("feature", "consumer", "v53_delta")}
             for row in data["nodes"]]
     if digest(rows) != data["catalog_hash"]:
@@ -56,6 +57,7 @@ def resolve(growth, account_key="cn/local"):
             if "alpha_activated_node_ids" in growth:
                 ids = normalize(growth["alpha_activated_node_ids"])
                 if ids:
+                    next_nodes(ids)
                     row = record(ids, "legacy", account_key=account_key)
                     row["observed_at"] = None
                     return row
@@ -68,6 +70,8 @@ def resolve(growth, account_key="cn/local"):
                      unknown=normalize(raw["unknown_ids"]), account_key=account_key)
         if row["status"] != raw["status"]:
             raise ValueError
+        if row["status"] == "complete":
+            next_nodes(row["active_ids"])
         row["observed_at"] = raw.get("observed_at")
         return row
     except (ValueError, KeyError, TypeError):
@@ -82,9 +86,9 @@ def freeze(growth, account_key="cn/local"):
 
 
 def for_run(growth):
-    """未开放录入时只在运行内默认全满，不写进账号档案。"""
+    """无完整记录时仅在运行内默认全满。冲突状态留待用户核对。"""
     snap = freeze(growth)
-    if snap["status"] == "complete":
+    if snap["status"] in ("complete", "conflict"):
         return snap
     default = freeze({"alpha": record(sorted(node_ids()), "manual")})
     default.update(source="default_full", input_status=snap["status"], observed_at=None)
@@ -96,6 +100,7 @@ def write_fields(growth, row):
     for k in ("alpha_tree_full", "alpha_activated_node_ids"):
         result.pop(k, None)
     if row["status"] == "complete":
+        next_nodes(row["active_ids"])
         result.update(alpha_activated_node_ids=row["active_ids"], alpha_tree_full=set(row["active_ids"]) == node_ids())
     return result
 
@@ -114,16 +119,64 @@ def fields(root):
     return dict(snapshot=freeze(data), version=digest(data), nodes=catalog()["nodes"])
 
 
-def save(root, body):
+def _write_shared(path, temp, previous, *, rolling=False):
+    """VMware shared folders may allow writes but reject replace-existing."""
+    payload = temp.read_bytes()
+    with path.open("r+b") as dest:
+        original = dest.read()
+        if json.loads(original.decode("utf-8-sig")) != previous:
+            raise ValueError("账号数据已经更新，请重新读取")
+        if rolling:
+            backup_path = path.with_suffix(".checkpoint.bak")
+            backup_path.write_bytes(original)
+        else:
+            with NamedTemporaryFile(dir=path.parent, prefix=path.stem+"-", suffix=".bak",
+                                    delete=False) as backup:
+                backup.write(original)
+                backup_path = Path(backup.name)
+        if backup_path.read_bytes() != original or path.read_bytes() != original:
+            raise ValueError("账号数据已变化或备份校验失败，请重新读取")
+
+        def write_checked(data):
+            dest.seek(0)
+            if dest.write(data) != len(data):
+                raise OSError("写入未完成")
+            dest.truncate(len(data))
+            dest.flush()
+            dest.seek(0)
+            if dest.read() != data:
+                raise OSError("写入校验失败")
+
+        try:
+            write_checked(payload)
+        except OSError as exc:
+            try:
+                write_checked(original)
+            except OSError as rollback:
+                raise ValueError(f"写入和回滚失败，请从 {backup_path} 恢复") from rollback
+            raise ValueError("写入失败，已恢复原档") from exc
+
+
+def save(root, body, *, scan=False):
     path = root / "data/learned/account_growth.json"
     previous = read(path)
     if not isinstance(body, dict) or body.get("version") != digest(previous):
-        raise ValueError("账号练度已变化，请重新打开强化设置")
-    if body.get("clear") is True:
+        raise ValueError("账号练度已变化，请重试")
+    if scan:
+        old = resolve(previous)
+        if old["locked"] or old["status"] == "conflict":
+            raise ValueError("原阿尔法记录锁定或冲突，已保留原档")
+        row = record(body["ids"], "scan")
+    elif body.get("clear") is True:
         row = record([], "unset", unknown=sorted(node_ids()))
     else:
         row = record(body.get("ids"), "manual", locked=body.get("locked", True))
     updated = write_fields(previous, row)
+    save_growth(path, previous, updated)
+    return freeze(updated)
+
+
+def save_growth(path, previous, updated):
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
         tmp.write(json.dumps(updated, ensure_ascii=False, indent=2).encode())
@@ -131,7 +184,53 @@ def save(root, body):
     try:
         if read(path) != previous:
             raise ValueError("账号练度已经更新，请重新读取")
-        temp.replace(path)
+        try:
+            temp.replace(path)
+        except PermissionError:
+            if not path.is_file():
+                raise
+            _write_shared(path, temp, previous)
+    except PermissionError as exc:
+        raise ValueError("账号练度文件无法写入，请检查共享目录写权限或文件占用") from exc
     finally:
         temp.unlink(missing_ok=True)
-    return freeze(updated)
+
+
+@lru_cache(maxsize=1)
+def prerequisites():
+    """All three slots matter, including the third branch of each junction."""
+    from types import MappingProxyType
+    return MappingProxyType({
+        row["node_id"]: frozenset(row[f"pre_node_{i}"] for i in (1, 2, 3) if row[f"pre_node_{i}"])
+        for row in catalog()["nodes"]
+    })
+
+
+def next_nodes(ids):
+    """三路全部点满才能合流。只校验，不自动补点。"""
+    active = set(normalize(ids))
+    graph = prerequisites()
+
+    def ready(node):
+        deps = graph[node]
+        return deps <= active
+
+    blocked = sorted(n for n in active if not ready(n))
+    if blocked:
+        missing = sorted(set().union(*(graph[n] for n in blocked)) - active)
+        raise ValueError(f"阿尔法节点 {blocked} 缺少前置 {missing}，合流前须点满三路")
+    return sorted(n for n in graph.keys() - active if ready(n))
+
+
+def training_states():
+    """Enumerate reachable states, deduplicating alternate build orders."""
+    todo = [()]
+    seen = {()}
+    for state in todo:
+        children = next_nodes(list(state))
+        yield state
+        for node in children:
+            child = tuple(sorted((*state, node)))
+            if child not in seen:
+                seen.add(child)
+                todo.append(child)

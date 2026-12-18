@@ -227,7 +227,7 @@ class Plan:
 
 
 def make_plan(m: AreaMap, col: int, starts: list[int], thr: float, values: dict | None = None, extreme: str = "all",
-              ban: tuple[str, ...] = ()) -> Plan:
+              ban: tuple[str, ...] = (), *, shop_budget: tuple[int, int, int] | None = None) -> Plan:
     """现在站在第 col−1 列，starts 是第 col 列里现在能走的行（地图上发光的那些）。
 
     先比极难数，再比这条路上的格子一共值多少分（values 可以覆盖 ROUTE_VALUES 里的数），最后取靠上的。
@@ -238,11 +238,11 @@ def make_plan(m: AreaMap, col: int, starts: list[int], thr: float, values: dict 
     sign = -1 if extreme == "avoid" else 1
     wanted_cols = [c for c in m.extreme_cols() if c >= col]
     # (c, ly) → (极难数, 分数, −行高之和, 路径, 极难数相同的走法有几条)
-    best: dict[tuple[int, int], tuple[int, float, int, list[tuple[int, int]], int] | None] = {}
+    best: dict[tuple[int, int, int], tuple[int, float, int, list[tuple[int, int]], int] | None] = {}
 
-    def go(c: int, ly: int) -> tuple[int, float, int, list[tuple[int, int]], int] | None:
+    def go(c: int, ly: int, balance: int) -> tuple[int, float, int, list[tuple[int, int]], int] | None:
         """从 (c, ly) 走到尽头。走不到尽头返回 None。"""
-        key = (c, ly)
+        key = (c, ly, balance)
         if key in best:
             return best[key]
         kind = m.rows.get(c, {}).get(ly)
@@ -251,12 +251,21 @@ def make_plan(m: AreaMap, col: int, starts: list[int], thr: float, values: dict 
             return None
         gain = sign if kind == "extreme" else 0
         val = 0.0 if kind == "extreme" else tile_value(kind, values)     # 极难已经单独比过了，不再算进分数
+        if shop_budget is not None:
+            # 只把进店前走过的战斗折成购买力。不同前缀汇合时不能共享余额。
+            if kind == "shop":
+                val = shop_value(balance, m.area)
+                balance = 0
+            elif kind == "normal":
+                balance += shop_budget[1]
+            elif kind == "extreme":
+                balance += shop_budget[2]
         if c >= m.last:
             best[key] = (gain, val, -ly, [(c, ly)], 1)
             return best[key]
         top, ties = None, 0
         for nb in m.nexts(c, ly, thr):
-            sub = go(c + 1, nb)
+            sub = go(c + 1, nb, balance)
             if sub is None:
                 continue
             cand = (sub[0] + gain, sub[1] + val, sub[2] - ly, [(c, ly)] + sub[3], sub[4])
@@ -271,7 +280,7 @@ def make_plan(m: AreaMap, col: int, starts: list[int], thr: float, values: dict 
 
     top, ties = None, 0
     for ly in sorted(starts):
-        r = go(col, ly)
+        r = go(col, ly, shop_budget[0] if shop_budget else 0)
         if r is None:
             continue
         if top is None or r[0] > top[0]:
@@ -285,7 +294,7 @@ def make_plan(m: AreaMap, col: int, starts: list[int], thr: float, values: dict 
     on_path = {c for c, ly in top[3] if m.rows.get(c, {}).get(ly) == "extreme"}
     # go() is only called from the observed starts. A nonempty suffix proves
     # that the tile also lies on a route that can finish the area.
-    reachable = {c for (c, ly), suffix in best.items()
+    reachable = {c for (c, ly, _), suffix in best.items()
                  if suffix is not None and m.rows.get(c, {}).get(ly) == "extreme"}
     blocked = [c for c in wanted_cols if c not in on_path]
     return Plan(top[3], len(on_path), len(wanted_cols), blocked, extreme != "all" or not blocked,

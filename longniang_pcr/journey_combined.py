@@ -19,15 +19,15 @@ from zipimport import zipimporter
 
 import numpy as np
 
-from . import alpha_combat, journey_mark
-from .advisor import ReviewQueue
+from . import alpha_combat, journey_features, journey_mark
+
 from .mzq_inputs import MZQInputError, _read, player_observations_missing
 from .paths import PROJECT_ROOT
 
 
 MODEL_PATH = PROJECT_ROOT / "data" / "learned" / "journey-independent.zip"
-PACKAGE = "dragon_pcr_journey_independent_v53"
-RELEASE_SHA256 = "217c381cd440b95a78c0c55c31fb2c161869363d998dd1f7b01a1a6d284deb2c"
+PACKAGE = "dragon_pcr_journey_independent_v75"
+RELEASE_SHA256 = "04256355c5ef3419333004538eec17f1ca50e409f3040b2f26b370197dbc6598"
 _IMPORT_LOCK = Lock()
 GROWTH_FIELDS = ("TalentSkillLevels", "TalentSkillNodeLevels", "MasterSkillNodeLevels",
                  "LabyrinthEnhancedNodeIds", "RoleMastery")
@@ -150,9 +150,15 @@ class CombinedPolicy:
         self.package = PACKAGE
         with ZipFile(path) as archive:
             self.reference = json.loads(archive.read("client-reference.json"))
-        self.review = ReviewQueue()
+            self._preload = json.loads(archive.read("client-preload.json"))
+
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="journey-l1l2")
         self._worker.submit(lambda: self._l1)
+
+    @cached_property
+    def review(self):
+        from .advisor import ReviewQueue
+        return ReviewQueue()
 
     def _module(self):
         package = self.package
@@ -174,11 +180,25 @@ class CombinedPolicy:
 
     @cached_property
     def _l1(self):
-        module = self._module()
-        with ZipFile(self.path) as archive:
-            return module.L1L2Policy(ArchivePath(archive))
+        with ThreadPoolExecutor(max_workers=1) as startup:
+            runtime = startup.submit(import_module,"onnxruntime")
+            module = self._module()
+            with ZipFile(self.path) as archive:
+                model = module.L1L2Policy(ArchivePath(archive))
+            runtime.result()
+        if model.selector.config["fields"] != list(alpha_combat.FIELDS):
+            raise Unavailable("阿尔法特征顺序与冻结包不符")
+        journey_features.install(model)
+        from . import preload_single, journey_training
+        journey_training.install(model)
+        preload_single.bind(model,self._preload,Unavailable)
+        from . import l2_single
+        l2_single.install(model,self.path,self._preload)
+        from . import road_choice
+        road_choice.install(model)
+        return model
 
-    def _inputs(self, state):
+    def _inputs(self, state, *, single=True):
         if reason := state.get("l1_unavailable"):
             raise Unavailable(reason)
         result = dict(state, **state.get("l1_state", {}))
@@ -187,6 +207,11 @@ class CombinedPolicy:
             reference = json.loads(self._l1.growth.anchors["account"])
             reference["LabyrinthEnhancedNodeIds"] = result.pop("reference_alpha_ids")
             result.update(growth="account", account_growth=reference)
+        if "alpha_combat" in result:
+            journey_features.bind_alpha(result, self._l1.growth.anchors)
+        if single and result.get("training_observed"):
+            from . import journey_training
+            journey_training.prepare(self._l1, result)
         return result
 
     def _nominate_pair(self, inputs):
@@ -195,6 +220,8 @@ class CombinedPolicy:
         roster = {str(uid) for uid, _ in inputs["roster"]}
         if len(roster) < 10:
             raise Unavailable("无法从名单排出两支五人队")
+        if hasattr(type(model), "pair_policy"):
+            return model.relay(inputs, count=2)
         pool = model.pool(inputs)
         teams = {}
 
@@ -217,7 +244,7 @@ class CombinedPolicy:
         if len(teams) < 2:
             raise Unavailable("缺少合法双队候选")
         slate = list(teams.values())
-        scores = model.pool(inputs, teams=slate)["score"]
+        scores = journey_features.pair_scores(model, inputs, pool, slate)
         members = list(teams)
         order = sorted(range(len(slate)), key=lambda i: -scores[i])
         pairs = [(float(scores[i]) + float(scores[j]), i, j)
@@ -230,7 +257,7 @@ class CombinedPolicy:
         return dict(teams=ranked[0], relay_reserves=ranked[1:], candidates=len(pairs))
 
     def _nominate(self, state, *, relay_count=0):
-        inputs = self._inputs(state)
+        inputs = self._inputs(state, single=not relay_count)
         model = self._l1
         if relay_count == 2:
             answer = self._nominate_pair(inputs)
@@ -249,6 +276,8 @@ class CombinedPolicy:
             answer = dict(teams=teams)
         else:
             answer = model.pick(inputs)
+        if inputs.get("training_projection"):
+            answer = dict(answer, projected_units=list(inputs["training_projection"]))
         return dict(answer, source="l1l2", simulations=0)
 
     def _relay_retry(self, state, count, tried):
@@ -263,7 +292,7 @@ class CombinedPolicy:
         if fresh:
             return dict(answer, teams=fresh[0], relay_reserves=fresh[1:])
 
-        inputs = self._inputs(state)
+        inputs = self._inputs(state, single=False)
         base = answer["teams"]
         active = [actor for row in base for actor in row]
         used = {str(uid) for uid, _ in active}
@@ -282,35 +311,90 @@ class CombinedPolicy:
                 teams.update(zip(key, rows))
         if not plans:
             raise Unavailable("L1/L2 接力重打没有未试方案")
-        scores = self._l1.pool(inputs, teams=list(teams.values()))["score"]
+        model = self._l1
+        if count == 2 and hasattr(type(model), "pair_policy"):
+            model = model.pair_policy()
+        scores = model.pool(inputs, teams=list(teams.values()))["score"]
         values = dict(zip(teams, scores, strict=True))
         best = sorted(plans, key=lambda key: -sum(float(values[row]) for row in key))[:3]
         return dict(teams=plans[best[0]], relay_reserves=[plans[k] for k in best[1:]],
                     candidates=len(plans), source="l1l2", simulations=0)
 
-    def _reward(self, state, stopped):
+    def _reward(self, state, stopped, queued=None):
         started = monotonic()
+        mark = state["decision"] in ("mark", "role_mark")
+        warmup_ms = 0.
 
         def check():
             if stopped.is_set():
                 raise CancelledError()
 
         def value(inputs):
+            nonlocal warmup_ms
             check()
-            if inputs["decision"] in ("mark", "role_mark") and not getattr(self, "_mark_ready", False):
+            if mark and not getattr(self, "_mark_ready", False):
+                warmup = monotonic()
                 journey_mark.enable_reuse(self._l1, self.path)
                 self._mark_ready = True
+                warmup_ms = (monotonic() - warmup) * 1000
+                check()
             return journey_mark.reward(self._l1, inputs, check)
 
+        check()
+        opening_plan = state.pop("opening_plan",None) if state["decision"] == "opening" else None
+        if opening_plan and "worlds" in opening_plan:
+            from . import opening_future
+            count = opening_plan["original_count"]
+            before = monotonic()
+            try:
+                built = opening_future.build(self, opening_plan, check)
+                if built:
+                    opening_plan.update(built)
+                else:
+                    opening_plan = None
+            except CancelledError:
+                raise
+            except Exception as exc:
+                state["opening_plan_error"] = type(exc).__name__
+                opening_plan = None
+            if not opening_plan:
+                state["options"] = state["options"][:count]
+            # Construction previously preceded the forecast budget.
+            queued = (queued or started) + (monotonic() - before)
+            check()
         inputs = self._inputs(state)
+        input_ms = (monotonic() - started) * 1000
         if inputs["decision"] == "relic":
             pick, evidence = self._relic_choice(value, inputs,
                                                compare_baseline=inputs.get("compare_relic_baseline", False))
         else:
-            pick, evidence = value(inputs)
-        if inputs["decision"] in ("mark", "role_mark"):
+            if opening_plan and opening_plan.get("original_count"):
+                count = opening_plan["original_count"]
+                pick, evidence = value(dict(inputs,options=inputs["options"][:count]))
+                opening_plan = dict(opening_plan,original_count=len(evidence["decisions"]))
+                if len(inputs["options"]) > count:
+                    try:
+                        _, extra = value(dict(inputs,options=inputs["options"][count:],baseline=0))
+                        evidence = dict(evidence,decisions=[*evidence["decisions"],*extra["decisions"]])
+                    except CancelledError:
+                        raise
+                    except Exception as exc:
+                        opening_plan = dict(skip="extension_unavailable",reason=type(exc).__name__)
+            else:
+                pick, evidence = value(inputs)
+        if inputs["decision"] == "opening":
+            from . import opening_future
+            report = (opening_future.evaluate(self._l1, inputs, opening_plan, pick, evidence["decisions"],
+                                              check, queued or started) if opening_plan else
+                      dict(status="snapshot_unavailable", reason=inputs.get("opening_plan_error")))
+            evidence = dict(evidence, opening_future=report)
+        if mark:
+            timings = dict(evidence.get("mark_stage_ms", {}), state_input=round(input_ms, 2),
+                           warmup=round(warmup_ms, 2))
+            if queued is not None:
+                timings["queue"] = round((started - queued) * 1000, 2)
             evidence = dict(evidence, mark_inference_ms=round((monotonic() - started) * 1000),
-                            mark_encounters=len(inputs.get("encounters", ())))
+                            mark_encounters=len(inputs.get("encounters", ())), mark_stage_ms=timings)
         if "alpha_snapshot_id" in inputs:
             evidence = dict(evidence, alpha_snapshot_id=inputs["alpha_snapshot_id"],
                             partial_inputs=bool(inputs.get("partial_inputs")))
@@ -323,9 +407,10 @@ class CombinedPolicy:
     def _relic_choice(value, state, *, compare_baseline=False):
         offers = []
         for index, variants in state["options"]:
-            relics = [*state["relics"], state["relic_items"][index]]
+            item = state["relic_items"][index]
+            relics = [*state["relics"], item]
             _, evidence = value(dict(state, options=[(index, variants)], relics=relics))
-            offers.extend(evidence["decisions"])
+            offers.extend(dict(row, id=item) for row in evidence["decisions"])
         best = max(offers, key=lambda row: (row["points"], row["option"] == state["fallback"]))
         details = dict(decisions=offers, simulations=0)
         if compare_baseline:
@@ -431,6 +516,10 @@ class CombinedPolicy:
                     uid = inputs.unit_id(name)
                 except MZQInputError:
                     continue
+                if name in borrowed and int(uid) in (112401,112501,112601):
+                    raise Unavailable(f"{uid} has no CN loan template")
+                if not journey_features.version_open(uid):
+                    continue
                 if uid in ids:
                     ambiguous.add(uid)
                 ids[uid] = name
@@ -456,10 +545,16 @@ class CombinedPolicy:
             state["partial_inputs"] = True
         try:
             state["l1_state"] = self._l1_opening(advisor, list(ids.values()), borrowed, mods, ids)
-            if state["l1_state"].get("panel_sources", {}).get("growth") == "reference":
+            profiles = state["l1_state"]["panel_sources"]
+            if len(state["l1_state"]["roster"]) < required:
+                raise Unavailable(f"兼容练度不足 {required} 人，已排除 " + "、".join(profiles["unavailable"]))
+            if profiles.get("growth") == "reference":
                 state["partial_inputs"] = True
         except (MZQInputError, Unavailable, KeyError) as exc:
             state["l1_unavailable"] = str(exc)
+        if kind == "normal" and "road_previous" in mods:
+            from . import road_choice
+            road_choice.capture(state, mods, ids, area)
         return Opening(state, {str(uid): name for uid, name in ids.items()}, mods, stage)
 
     def _l1_opening(self, advisor, names, borrowed, mods, ids):
@@ -484,11 +579,36 @@ class CombinedPolicy:
                     rows[uid], = panels((name,))
                 except MZQInputError:
                     continue
+        from . import journey_training
+        observed = {}
         estimated, unmatched, roster = [], [], []
+        equipped, exceeded, incompatible = {}, [], {}
         for uid in dict.fromkeys((*rows, *ids)):
             name, player = ids[uid], rows.get(uid)
             loan = name in borrowed
             expected = "npc" if loan else "owned"
+            if str(uid) in self._preload["cards"]:
+                from . import preload_single
+                profile = "npc" if loan else "account"
+                source = sources.get(uid, {})
+                if source.get("ownership") != expected:
+                    raise Unavailable(f"{name} 的持有或借用状态未确认")
+                if loan and uid not in inputs.cn["npc"]:
+                    raise Unavailable(f"{name} 没有国服借用模板")
+                selected, top = {}, []
+                try:
+                    preload_single.capture(self._preload, uid, profile, player, source, selected, top, Unavailable)
+                except Unavailable as exc:
+                    incompatible[name] = str(exc)
+                    unmatched.append(name)
+                    continue
+                equipped.update(selected)
+                exceeded.extend(top)
+                roster.append((str(uid),profile))
+                continue
+            # Actual request keeps six stars. L1 still uses its immutable three-star NPC reference.
+            if player and loan and player["rarity"] == 6:
+                player = dict(player, rarity=3)
             labels = self.reference["players"].get(str(uid), {})
             label = labels.get(fingerprint(player)) if player is not None else None
             if (label is not None and sources[uid]["ownership"] == expected and loan == (label == "npc")
@@ -499,11 +619,13 @@ class CombinedPolicy:
             if fallback in labels.values():
                 roster.append((str(uid), fallback))
                 estimated.append(name)
+                if not loan and (values := journey_training.observed(player, sources.get(uid, {}))):
+                    observed[str(uid)] = values
             else:
                 unmatched.append(name)
-        if unmatched and len(roster) < min(5, len(names)):
-            raise Unavailable(f"{len(unmatched)} 个角色面板无法确认或与模型档不符")
-        state = dict(roster=roster, growth="account")
+        state = dict(roster=roster, growth="account", equipped=equipped, exceeded=exceeded)
+        if observed:
+            state["training_observed"] = observed
         if growth is not None:
             growth_id = fingerprint({name: growth[name] for name in GROWTH_FIELDS})
             anchor = self.reference["growth"].get(growth_id)
@@ -514,32 +636,77 @@ class CombinedPolicy:
         snap = mods.get("alpha_snapshot", {})
         if growth is None and snap.get("status") == "complete":
             state["reference_alpha_ids"] = snap["active_ids"]
-        state["panel_sources"] = dict(reference=estimated, unavailable=unmatched,
+        state["panel_sources"] = dict(reference=estimated, unavailable=unmatched, incompatible=incompatible,
                                       growth="reference" if growth is None else "observed")
         return state
 
     def nominate(self, opening, *, eligible=None):
         state = opening.state
         if eligible is not None:
+            state = dict(state)
+            state.pop("road_previous", None)
             allowed = {uid for uid, name in opening.names.items() if name in eligible}
             state = dict(state, roster=[row for row in state["roster"] if str(row[0]) in allowed])
             if l1 := state.get("l1_state"):
                 state["l1_state"] = dict(l1, roster=[row for row in l1["roster"] if str(row[0]) in allowed])
+                if len(state["l1_state"]["roster"]) < min(5, state["owned_count"]):
+                    state["l1_unavailable"] = "复核过滤后可用角色不足"
         return self._worker.submit(self._nominate, state)
 
     def nominate_single_reserves(self, opening, eligible, tried):
         return {"l1l2": self._worker.submit(self._l1_single_reserves, opening.state, set(eligible), frozenset(tried))}
 
+    def nominate_single_rescue(self, opening, eligible, tried, *, lead=(), limit=3):
+        return {"l1l2": self._worker.submit(self._l1_single_rescue, opening.state, set(eligible),
+                                            frozenset(tried), limit, tuple(lead))}
+
+    def _l1_single_rescue(self, state, eligible, tried, limit, lead=()):
+        inputs = self._inputs(state)
+        inputs.pop("road_previous", None)
+        eligible = set(map(str, eligible))
+        inputs["roster"] = [row for row in inputs["roster"] if str(row[0]) in eligible]
+        if len(inputs["roster"]) < 5 or limit <= 0:
+            return []
+        pool = self._l1.pool(inputs)
+        seen = {frozenset(map(str, team)) for team in tried}
+        available = []
+        for team, score, win in zip(pool["teams"], pool["score"], pool["win"], strict=True):
+            members = frozenset(str(uid) for uid, _ in team)
+            if len(team) == len(members) == 5 and members <= eligible and members not in seen:
+                available.append((team, members, float(score), float(win)))
+
+        selected = []
+
+        def rank(row):
+            _, members, score, win = row
+            if not selected and lead:
+                if len(members.intersection(lead)) <= 3:
+                    return (1, score, 0.)
+                return (0, win, score)
+            diverse = all(len(members & old) <= 3 for old in seen)
+            if not selected and diverse:
+                return (1, score, win)
+            return (int(diverse), win, score)
+
+        while available and len(selected) < limit:
+            team, members, _, _ = max(available, key=rank)
+            selected.append(team)
+            seen.add(members)
+            available = [row for row in available if row[1] != members]
+        return selected
+
     def _l1_single_reserves(self, state, eligible, tried):
         inputs = self._inputs(state)
+        inputs.pop("road_previous", None)
         inputs["roster"] = [row for row in inputs["roster"] if str(row[0]) in eligible]
         if len(inputs["roster"]) < 5:
             return []
         policy = self._l1
         excluded = set(tried)
         reserves = []
-        for proposal in policy.propose(inputs):
-            team = proposal["team"]
+        pool = policy.pool(inputs)
+        for index in pool["picks"]:
+            team = pool["teams"][index]
             members = frozenset(uid for uid, _ in team)
             if len(members) == 5 and members not in excluded:
                 reserves.append(team)
@@ -557,15 +724,15 @@ class CombinedPolicy:
         if not count:
             return reserves
         prior = runtime.LineupPrior(battle, policy.forecast.cards, 5)
-        teams = policy.candidates(battle, count if count <= 126 else 64, lineup=prior)
-        scores = _pooled_forecast(policy.forecast.scores_many(openings, teams), quests, teams)
         high_pressure = battle.kind in ("hard", "boss")
-        if high_pressure and len(teams) < count:
-            extra = runtime.expand(battle, teams, scores[:, 0])
-            if extra:
-                added = _pooled_forecast(policy.forecast.scores_many(openings, extra), quests, extra)
-                scores = np.concatenate((scores, added))
-                teams.extend(extra)
+        if len(inputs.get("road_quests") or ()) <= 1:
+            # pool() already evaluated the base and expansion with this exact opening.
+            teams = list(pool["teams"])
+            scores = np.column_stack((pool["win"], pool["seconds"]))
+        else:
+            # Grouped road retries search more teams than the initial bounded pool.
+            teams = policy.candidates(battle, count if count <= 126 else 64, lineup=prior)
+            scores = _pooled_forecast(policy.forecast.scores_many(openings, teams), quests, teams)
         standard_count = len(teams)
         protected = _protected_teams(battle, prior) if high_pressure else set()
         if extra := sorted(protected.difference(teams)):
@@ -616,8 +783,14 @@ class CombinedPolicy:
                 continue
             owned = owns(name)
             label = "account" if owned else "npc"
-            if owned is None:
+            if not journey_features.version_open(uid):
+                excluded[name] = "国服尚未确认实装或未到开放时间"
+            elif owned is None:
                 excluded[name] = "持有状态未确认"
+            elif not owned and int(uid) in (112401,112501,112601):
+                excluded[name] = "国服没有该借用模板"
+            elif uid in ("136301","136401"):
+                labels[name] = (uid,label)
             elif label not in self.reference["players"].get(uid, {}).values():
                 excluded[name] = "缺少 L1 参考面板"
             else:
@@ -681,7 +854,11 @@ class CombinedPolicy:
 
     def nominate_reward(self, state):
         stopped = Event()
-        job = self._worker.submit(self._reward, deepcopy(state), stopped)
+        plan = state.get("opening_plan") or {}
+        # Share only read-only MZQ tables. Copy account evidence and isolate the player cache.
+        tables = plan["advisor"].inputs if "worlds" in plan else None
+        frozen = deepcopy(state, {id(tables): tables} if tables is not None else {})
+        job = self._worker.submit(self._reward, frozen, stopped, monotonic())
         return RewardNominations(job, stopped)
 
     def close(self):

@@ -88,7 +88,8 @@ def defaults(root, options, mastery, *, cached_only=False):
     inputs = [data / name for name in ("battle.json", "battle_timing.json", "battle_training.json",
                                        "ex_test_passives.json", "ability_tags.json", "rotation_scores.json",
                                        "ability_mastery.json", "ability_loan_scores.json", "knight_growth.json")]
-    inputs.extend((source.with_name("account_growth.json"), root / "config/settings.json"))
+    inputs.extend((source.with_name("account_growth.json"), root / "config/settings.json",
+                   data / "battle_summons.json", paths.PROJECT_ROOT / "docs/alpha-cn-v1.json"))
     for path in inputs:
         try:
             info = path.stat()
@@ -100,7 +101,7 @@ def defaults(root, options, mastery, *, cached_only=False):
     for guild, names in options.items():
         pool = observed_path(root, guild)
         cache = pool.parent.parent / "opening_defaults" / pool.name
-        revision = ["account-panel-v2", revisions, stamp, sorted(names), mastery_key]
+        revision = ["account-panel-v3", revisions, stamp, sorted(names), mastery_key]
         previous = read(cache)
         if (isinstance(previous, dict) and previous.get("revision") == revision
                 and isinstance(previous.get("names"), list)):

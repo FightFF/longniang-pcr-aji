@@ -34,7 +34,7 @@ import sqlite3
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import replace
 from enum import Enum, auto
 from inspect import signature
@@ -56,7 +56,8 @@ from .. import relics as RL
 from .. import recruit_account
 from .. import relic_combat
 from .. import shopplan
-from .. import journey_combined, journey_inputs, journey_policy
+from ..economy import last_shop_history, road_income, shop_forecast, victory_gold
+from .. import journey_combined, journey_inputs, journey_policy, relic_shadow
 from .. import strategy as ST
 from .. import joint_boss
 from .. import abilities as AB
@@ -195,7 +196,7 @@ ROLE_RULE = [({"tank", "heal"}, "heal"), ({"attack", "break"}, "break"), ({"supp
 LABEL_NAMES = {"normal": "普通", "extreme": "极难", "boss": "首领", None: "非战斗格"}
 KIND_CN = {"normal": "普通战", "extreme": "极难", "boss": "首领战"}
 # 「更多选项」里绕商店那个勾在日志里的叫法（界面上的全名见 tools/gui.py 的 shop2）。2026-11-28 用户定的：必须绕过商店且经过极难才不重开
-SHOP_OPT = "第二层不能既绕开商店又经过极难就重开"
+SHOP_OPT = "区域 2 绕店走极难"
 PROFILE_CN = {"fast": "打法：快攻", "steady": "打法：稳（带坦克和治疗）", "sturdy": "打法：加厚", "burst": "打法：全输出"}
 TEAM_SOURCE_CN = {"l1l2": "L1/L2", "replacement": "规则补试单队",
                   "reserve": "保护阵容补试",
@@ -233,8 +234,9 @@ SHOP_MAX_SWIPES = 24
 SHOP_MAX_HUNT = 6
 SAME_DEFAULT = 3            # 其他页面：点了 3 次还在原地就停（多半是按钮是灰的，或者点的位置不对）
 MZQ_DECISION_TIMEOUT = 60.0
+SINGLE_RESCUE_REQUIRED_LOSSES = 6
 MZQ_RELAY_DECISION_TIMEOUT = 120.0
-REWARD_DECISION_TIMEOUT = 15.0
+REWARD_DECISION_TIMEOUT = journey_combined.journey_mark.REWARD_TIMEOUT
 
 
 def button_lit(img: np.ndarray, box: NBox) -> bool:
@@ -424,7 +426,9 @@ class Walk:
             active = set(snap["active_ids"])
             self.r.log.event("alpha_snapshot", snapshot=snap, model_panel_ids=sorted(active & supported),
                              outside_panel_ids=sorted(active - supported), mzq_enabled=self.estimate)
-            if snap["source"] == "default_full":
+            if snap["status"] == "conflict":
+                self.r.log.say("  阿尔法记录冲突，无法精确试打。请核对强化前置和三路合流。")
+            elif snap["source"] == "default_full":
                 self.r.log.say("  阿尔法强化默认全满。")
             else:
                 self.r.log.say(f"  阿尔法已确认 {len(active)}/{len(alpha.node_ids())}，来源 {snap['source']}。")
@@ -466,6 +470,7 @@ class Walk:
         self.unseen_group: dict[str, Any] = dict((counters or {}).get("unseen_group") or {})   # 极难格子里一排敌人、认不出是哪一组时用的对策（要范围输出）
         self.enemy: str | None = None                # 这一场认出来的敌人（对策表里的名字）
         self.enemy_stage: str | None = None
+        self.arena_event = False
         self.enemy_levels: tuple[int, ...] = ()
         self.road_enemy_count: int | None = None
         self.enemy_max_hp: int | None = None
@@ -492,7 +497,7 @@ class Walk:
         self.last_had: list[str] = []                # 这一场上的队带着哪种保命的人（"tank" = 有坦克或肉的前排顶在最前面，"heal" = 有会给全队回血的人）
         self.run_wins: dict[str, int] = {}           # 本局角色胜场记录，供战绩展示
         self.last_front: tuple[str | None, float] | None = None     # 这一场顶在最前面的“替身坦克”（名字, 耐打程度）；队里有真坦克或没人顶是 None
-        self.no_info: set[str] = set()               # 认出了名字、但角色表里还没有资料的人
+        self._reported_inputs: set[tuple[str, str]] = set()
         self.battle_kind = "normal"
         self.roster: dict[str, int] = {}             # 名单里各职能有几个人（上一次编队时数的，加上之后招的）
         self.recruit_side: str | None = None         # 招募时往物理队还是法队凑（上一次编队时看名单定的）
@@ -501,6 +506,7 @@ class Walk:
         self.targets: str | None = None              # 这一场的敌人是一群（"multi"）还是一个（"single"）：战斗准备页面上看的
         self.full_tabs: set[str] = set()             # 这一场编队时，哪些页签满了一屏（后面可能还有没看到的角色）
         self.series: dict[str, int] = {}             # 各遗物系列现在几级（自己记的）
+        self._clear_opening()
         self.opening_map = False
         self.opening_checked = False
         self.opening_route_checked = False
@@ -516,7 +522,7 @@ class Walk:
         self.teams_mid, self.teams_final = max(1, min(3, teams_mid)), max(1, min(3, teams_final))
         if self.tier.boss_mid_teams is not None:     # 第四档：区域 3 首领一开始就多编一队
             self.teams_mid = max(self.teams_mid, min(3, self.tier.boss_mid_teams))
-        if self.reroll["boss3_single"]:              # 勾了「第三层首领一队过不了就重开」：只编队伍 1，重打也不加队
+        if self.reroll["boss3_single"]:              # 勾了「区域 3 首领限一队」：只编队伍 1，重打也不加队
             self.teams_mid = 1
         self.cleared = False                         # 最终首领打完了，正在走结算
         self.at_final = False                        # 走到最终首领跟前了（这一趟不打，撤退）
@@ -533,6 +539,7 @@ class Walk:
         self.restart = False                         # 撤退是因为极难走不到（外面可以据此重开）
         self.surveys: list[dict[str, Any]] = []
         self.hud: dict[str, int | None] = {"chars": None, "relics": None, "chests": None, "coins": None}   # 地图上最近一次读到的四个数字
+        self.pending_victory_gold = 0  # 仅用于战后购买力估算，不写入实测余额或 MZQ 开战输入。
         self.reward_counts: dict[str, int] = {}  # 已确认结算，等待地图数字刷新。
         self.final_score: int | None = None          # 战前估分；接手续打时为下限
         self.result_score: int | None = None         # 结算页的实得分
@@ -549,7 +556,7 @@ class Walk:
         self.resume = bool(resume)
         self.took_over = False                       # 这一局是接手的（出发前的通行证数字、前面走过的格子都没看到）
         self.resume_roster_due = False
-        self.marks_said = False                      # 「第一层没双角色格就重开」说不准的那句话说过没有
+        self.marks_said = False                      # 「区域 1 凑齐双印记」说不准的那句话说过没有
         self.resume_said = False
         self.mid_area = False                        # 接手以后还没看过图：第一次看图是从区域中途看起的
         self.pass_block: str | None = None           # 勾了接着打时：通行证不够出发的那句话先留着，点了「出发」真到了公会选择页（没有进行中的一局）再停
@@ -628,6 +635,8 @@ class Walk:
                 self.r.log.event("hud_drop", field=k, was=new[k], read=v)
                 continue
             new[k] = v
+            if k == "coins":
+                self.pending_victory_gold = 0
             self.reward_counts.pop(k, None)
         if new != self.hud:
             self.hud = new
@@ -638,11 +647,22 @@ class Walk:
         if type(count) is int:
             self.reward_counts[key] = count + 1
 
+    def _auto_shop_route(self) -> bool:
+        return self.shop_buy and self.survey and not isinstance(self.route_values.get("shop"), (int, float))
+
+    def _route_budget(self):
+        coins = self.hud.get("coins")
+        if self.area == 5 and self._auto_shop_route() and coins is not None and not self._shop_rule():
+            return (coins, *road_income(self.fights))
+        return None
+
     def _route_values(self) -> dict:
         """排路线用的每种格子的分值。商店那一项写的是 "auto"（默认）时按现在手里的金币现算；不买东西时商店不值分。"""
         v = dict(self.route_values)
         if not isinstance(v.get("shop", "auto"), (int, float)):
             v["shop"] = shop_value(self.hud["coins"], self.area) if self.shop_buy else 0.0
+        if self._route_budget() is not None:
+            v.setdefault("normal", 400)  # 普通战和角色各 200，金币只在实际经过的商店折分。
         return v
 
     def _say_final_score(self) -> None:
@@ -717,11 +737,12 @@ class Walk:
         return "下一格是首领"
 
     def _boss_teams(self) -> int:
-        if self.boss_extra:
-            return min(3, (self.teams_final if self.area == 5 else self.teams_mid) + self.boss_extra)
-        return self._boss_teams_base()
+        return min(3, self._boss_teams_base() + self.boss_extra)
 
     def _boss_teams_base(self) -> int:
+        # 五区先独立提名单队。服务临时暂停不能在编队途中改变队数。
+        if self.area == 5 and self.combined_policy is not None and self.estimate:
+            return 1
         return self.teams_final if self.area == 5 else self.teams_mid
 
     def _prepare_boss_teams(self, *, first: bool = False) -> None:
@@ -846,7 +867,7 @@ class Walk:
         return bool((self.tier.reroll or self.reroll["no_shop_always"]) and self.area in self.reroll["no_shop_areas"])
 
     def _need_marks(self, m: AreaMap, col: int, starts: list[int], plan: Plan) -> Plan | None:
-        """勾了「第一层没双角色格就重开」（reroll 里的 marks_first = 2）：区域 1 的第 2、4 列各有一个印记格（给角色的格子），
+        """勾了「区域 1 凑齐双印记」（reroll 里的 marks_first = 2）：区域 1 的第 2、4 列各有一个印记格（给角色的格子），
         要踩到这么多个才往下走；踩不到 → 安排撤退重开，返回 None。踩得到 → 返回踩印记最多的那条路（别的照旧按分值挑）。
         地图上有没认出来的格子、说不准的时候不重开。接手的一局（前面走过什么没看到）不管。"""
         want = int(self.reroll["marks_first"])
@@ -868,10 +889,10 @@ class Walk:
         if maybe.ok and unsure >= want:              # 有没认出来的格子，可能就是印记格：说不准，不为这个重开
             if not self.marks_said:
                 self.marks_said = True
-                r.log.say(f"      勾了「第一层没双角色格就重开」，但这张图上有没认出来的格子，分不清踩不踩得到 {want} 个印记格：不为这个重开。")
+                r.log.say(f"      勾了「区域 1 凑齐双印记」，但这张图上有没认出来的格子，分不清踩不踩得到 {want} 个印记格：不为这个重开。")
             maybe.value -= big * sum(k in ("mark", None) for k in kinds(maybe))
             return maybe
-        why = f"区域 1 踩不到 {want} 个印记格（给角色的格子），最多 {got} 个（勾了「第一层没双角色格就重开」）"
+        why = f"区域 1 踩不到 {want} 个印记格（给角色的格子），最多 {got} 个（勾了「区域 1 凑齐双印记」）"
         r.log.say(f"      {why}：撤退重开。")
         r.log.event("marks_restart", area=self.area, col=self.col, got=got, want=want, path=[[c, ly] for c, ly in best.path])
         self.want_retreat, self.why_retreat, self.restart = True, why, True
@@ -921,7 +942,8 @@ class Walk:
                 return self._visible_tile(rc)
         for ly, t in by_row.items():                 # 走到跟前看得更清楚：补上这一列的格子类型
             m.set_tile(self.col + 1, ly, t.kind, True)
-        plan = make_plan(m, self.col + 1, glow, self.edge_thr, self._route_values(), self._extreme_mode())
+        plan = make_plan(m, self.col + 1, glow, self.edge_thr, self._route_values(), self._extreme_mode(),
+                         shop_budget=self._route_budget())
         if not m.complete or not plan.path:
             self.plan = None
             tile = self._visible_tile(rc)
@@ -981,7 +1003,7 @@ class Walk:
     def _give_up(self, plan: Plan) -> None:
         why = f"区域 {self.area} 一条路线走不满极难{self._extreme_gaps(plan)}"
         if self.area == 4 and self.reroll["double_ex4"]:
-            why += "（勾了「第四层没双极难就重开」）"
+            why += "（勾了「区域 4 走双极难」）"
         elif self.area != 4 and self.tier.extreme == "most" and self._shop_rule():
             why += f"（勾了「{SHOP_OPT}」）"          # 第三档平时不为极难重开，这一次是那个勾要的
         self.r.log.say(f"      {why}：撤退。")
@@ -1032,11 +1054,12 @@ class Walk:
                              for c, la, lb, score in crossed)
             r.log.say(f"      已过滤交叉假连线：{edges}")
             r.log.event("crossed_edges", area=self.area, edges=[list(e) for e in crossed])
-        plan = make_plan(m, 1, sorted(t.ly for t in rc), self.edge_thr, self._route_values(), self._extreme_mode())
+        plan = make_plan(m, 1, sorted(t.ly for t in rc), self.edge_thr, self._route_values(), self._extreme_mode(),
+                         shop_budget=self._route_budget())
         self.plan = plan if m.complete and plan.path else None
         if m.complete and plan.ok:
             alt = self._need_marks(m, 1, sorted(t.ly for t in rc), plan)
-            if alt is None:                          # 勾了「第一层没双角色格就重开」、踩不到两个印记格：已经安排撤退重开
+            if alt is None:                          # 勾了「区域 1 凑齐双印记」、踩不到两个印记格：已经安排撤退重开
                 self.surveys.append({"area": self.area, "cols": m.last, "extreme_cols": m.extreme_cols(), "ok": False, "blocked": [],
                                      "path": [[c, ly] for c, ly in plan.path], "value": plan.value, "ties": plan.ties,
                                      "kinds": [m.rows.get(c, {}).get(ly) for c, ly in plan.path], "marks_short": True})
@@ -1060,7 +1083,7 @@ class Walk:
             elif self.tier.extreme == "avoid":
                 note = f"　（{self.tier.name}：能不走极难就不走，这条路上有 {plan.extremes} 个）"
             elif plan.blocked:
-                who = "没勾「第四层没双极难就重开」，" if self.area == 4 and self.tier.extreme == "all" else self.tier.name
+                who = "没勾「区域 4 走双极难」，" if self.area == 4 and self.tier.extreme == "all" else self.tier.name
                 note = (f"　（路线打 {plan.extremes}/{plan.wanted} 个极难{self._extreme_gaps(plan)}；"
                         f"{who}不为这个重开）")
             else:
@@ -1288,7 +1311,31 @@ class Walk:
 
     # ---- 各页面 ----
 
-    def _combined_reward(self, decision, options, **kwargs):
+    def _report_inputs(self, reason, names):
+        """同一局内，每个角色的同一种输入问题只显示一次。"""
+        fresh = sorted({n for n in names if n and (reason, n) not in self._reported_inputs})
+        if not fresh:
+            return
+        self._reported_inputs.update((reason, n) for n in fresh)
+        label = "、".join(fresh[:6]) + (f"等 {len(fresh)} 人" if len(fresh) > 6 else "")
+        self.r.log.say(f"      {reason}：{label}。")
+
+    def _report_lineup_inputs(self, names, opening):
+        excluded = sorted(set(names) - set(opening.names.values()))
+        panels = opening.state.get("l1_state", {}).get("panel_sources", {})
+        missing = panels.get("unavailable", [])
+        if reason := opening.state.get("l1_unavailable"):
+            self.r.log.say(f"      L1/L2 无法配队。{reason}。")
+        if details := opening.state.get("l1_state", {}).get("panel_sources", {}).get("incompatible"):
+            self.r.log.event("combined_incompatible", n=self.battles + 1, reasons=details)
+        if excluded or missing:
+            self.r.log.event("combined_roster_excluded", n=self.battles + 1,
+                             unmapped=excluded, missing_panels=missing)
+        self._report_inputs("角色版本未能匹配可用的模型角色，未参与配队提名", excluded)
+        self._report_inputs("缺少可用的练度数据，未参与 L1 配队", missing)
+        self._report_inputs("L1 配队含参考字段（如技能、EX）", panels.get("reference", []))
+
+    def _combined_reward(self, decision, options, *, submit_only=False, **kwargs):
         policy = getattr(self, "combined_policy", None)
         if policy is None or self.advisor is None:
             return False, None
@@ -1301,10 +1348,12 @@ class Walk:
         if saved is None or saved[0] != key:
             if saved is not None and saved[1] is not None:
                 saved[1].cancel()
+            snapshot_started = time.perf_counter()
             try:
                 state = journey_inputs.reward(self, decision, options, **kwargs)
             except journey_combined.Unavailable as exc:
                 self.r.log.event("combined_reward_skip", decision=decision, reason=str(exc))
+                self.r.log.say(f"      跳过本次奖励估值。{exc}。")
                 state = None
             else:
                 if state is None:
@@ -1323,16 +1372,31 @@ class Walk:
                                      named=len(self.run_units), members=hud.get("chars"), relics_verified=verified)
                     self.r.log.say(f"      L1/L2 奖励估值跳过。{reason}。")
                 elif state.get("excluded_characters") or state.get("excluded_options"):
+                    excluded = state.get("excluded_characters", {})
+                    skipped = state.get("excluded_options", [])
                     self.r.log.event("combined_reward_excluded", decision=decision,
-                                     characters=state.get("excluded_characters", {}), options=state["excluded_options"])
-                    if decision == "recruit" and state["excluded_options"]:
-                        slots = "、".join(str(i + 1) for i in state["excluded_options"])
+                                     characters=excluded, options=skipped)
+                    for reason in sorted(set(excluded.values())):
+                        self._report_inputs(f"奖励估值未计入以下角色（{reason}）",
+                                            [name for name, why in excluded.items() if why == reason])
+                    if decision == "recruit" and skipped:
+                        slots = "、".join(str(i + 1) for i in skipped)
                         self.r.log.say(f"      招募第 {slots} 格未核实或已在队，不参与模型比较。")
+            if decision in ("mark", "role_mark") and state is not None:
+                self.r.log.event("mark_snapshot", decision=decision, opening=key, area=self.area,
+                                 elapsed_ms=round((time.perf_counter() - snapshot_started) * 1000, 2),
+                                 options=len(options), encounters=len(state.get("encounters", ())),
+                                 model_sha256=journey_combined.RELEASE_SHA256, frozen_state=state)
+                # Leave room for an in-flight inference batch and the worker callback.
+                state = dict(state, _mark_deadline=time.monotonic() + REWARD_DECISION_TIMEOUT
+                             - journey_combined.journey_mark.MARK_RESERVE)
             future = policy.nominate_reward(state) if state is not None else None
             saved = self._combined_reward_job = key, future, time.monotonic() + REWARD_DECISION_TIMEOUT
         _, future, deadline = saved
         if future is None:
             return False, None
+        if submit_only:
+            return True, None
         expired = time.monotonic() >= deadline
         if not future.done() and not expired:
             self._waiting_combined_reward = True
@@ -1346,6 +1410,9 @@ class Walk:
             else:
                 future.cancel()
                 raise journey_combined.RewardTimeout()
+            if details.get("mark_budget_limited"):
+                self.r.log.say(f"      印记估值保留完整轮次，每项最多 {details['mark_rounds'][-1]['draws']} 组，"
+                               f"已覆盖 {details['mark_encounters']} 个战斗场景。")
             return False, (picked, dict(details, opening=key, pending_proposals=False))
         except journey_combined.RewardTimeout as exc:
             self._combined_reward_job = key, None, deadline
@@ -1388,8 +1455,83 @@ class Walk:
             source = "静态初选"
         else:
             source = "行程估值" if details else "规则回退"
+        if decision == "opening" and (future := details.get("opening_future")):
+            if future["status"] == "complete":
+                changed = tuple(future["baseline"]) != tuple(pick)
+                source = "后续扩池复评改选" if changed else source
+                line += f"复评 {len(future['probes'])} 个后续场景，用时 {future['ms']/1000:.1f} 秒。"
+            elif future["status"] == "budget":
+                line += "后续扩池估值已到时，保留开局与首领复评。"
         self.r.log.say(line + f"最终选择 {shown(pick)}（{source}）。")
         return source
+
+    def _clear_opening(self):
+        self._opening_preview = None
+        if getattr(self, "_pending_opening_rule", None):
+            self._cancel_opening_job()
+
+    def _cancel_opening_job(self):
+        job = getattr(self, "_combined_reward_job", None)
+        if job and job[1] is not None:
+            job[1].cancel()
+        self._combined_reward_job = None
+        self._pending_opening_rule = None
+
+    def _read_opening_cards(self, img):
+        cards = CD.pick_cards(self.r.book, img)
+        return cards, [self.chars.identify(c.fp, c.role, c.attr)[0] for c in cards]
+
+    def _precompute_opening(self):
+        if self.want_retreat:
+            self._clear_opening()
+        elif self.scout_step >= 2 and self._opening_preview and self.combined_policy and self.advisor is not None:
+            guild, cards, names = self._opening_preview
+            self._opening_choice(guild, 0, cards, names, submit_only=True)
+
+    def _opening_choice(self, guild, n, cards, names, *, submit_only=False):
+        weights = self._tag_weights("normal", None, 1)
+        positions = [(c.role, c.attr) for c in cards]
+        inputs = dict(names=names, tags=[self.chars.tags(x) for x in names],
+                              atks=[self.chars.atk(x) for x in names],
+                              funcs=[self.chars.role_as(x) for x in names], aids=[self.chars.aid(x) for x in names],
+                              unlisted=[self.chars.owns(x) is False for x in names],
+                              positions=[self.chars.pos(x) for x in names],
+                              abilities=[self._tag_profile(x, weights) for x in names],
+                              road_learned=True,
+                              boss_guides=[self._tag_guide(self.counters[b]) for b in self.bosses if b in self.counters])
+        # Reuse only the deterministic rule result while waiting on this
+        # opening. Read the cards and recheck the job state on every poll.
+        pending = getattr(self, "_pending_opening_rule", None)
+        context = None
+        if all(names) and getattr(self, "combined_policy", None) and self.advisor is not None:
+            visible = set(getattr(self.chars, "attrs", ())) | self.chars.owned()
+            observer = getattr(self, "relics", None)
+            ledger = getattr(observer, "book", None)
+            route = (self.area_map.complete, self.area_map.rows) if self.plan and self.area_map else None
+            context = (guild, n, self.plan, route,
+                       tuple(c.index for c in cards), positions, inputs,
+                       tuple(map(type, inputs["abilities"])), self.chars.owned(),
+                       getattr(self.chars, "mark_excluded", None), visible, getattr(self, "shop_buy", None),
+                       getattr(ledger, "entries", None), getattr(observer, "used", None),
+                       getattr(ledger, "points", None), getattr(ledger, "exact", None),
+                       self.combined_policy.evidence_key(self.advisor, visible))
+        if pending and context is not None and pending[0] == context:
+            idx = list(pending[1])
+        else:
+            if pending:
+                self._cancel_opening_job()
+            idx = ST.choose_start(positions, **inputs)
+        if submit_only:
+            waiting, result = self._combined_reward("opening", names, fallback=idx, submit_only=True)
+        else:
+            waiting, result = self._combined_reward("opening", names, fallback=idx) if all(names) else (False, None)
+        if waiting:
+            if context is not None and not getattr(self, "_pending_opening_rule", None):
+                self._pending_opening_rule = (deepcopy(context), tuple(idx))
+            return idx, True, None
+        self._pending_opening_rule = None
+        self._combined_reward_job = None
+        return idx, False, result
 
     def _on_pick3(self, s: Seen) -> None:
         r = self.r
@@ -1399,6 +1541,7 @@ class Walk:
             raise Halt(f"「角色选择」右上角的已选人数没认出来（相似度 {score:.2f}）")
         n = int(key[-1])
         if n >= 3:
+            self._clear_opening()
             if r.tap(s, BOX["pick3.invite"], "去邀请") != "changed":
                 self.seen_pick3 = True
                 r.book.opening_dialog_expected = False
@@ -1410,6 +1553,13 @@ class Walk:
         guild_pick = settings.get("guild_picks", {}).get(guild)
         auto = openings.mode(settings) == "auto"
         if (auto or self.scout) and n == 0 and self.pick_auto is None and not self.opening_checked:
+            if auto and not isinstance(guild_pick, list) and not self.want_retreat:
+                try:
+                    cards, names = self._read_opening_cards(s.img)
+                    if len(names) >= 3 and all(names) and len(set(names)) == len(names):
+                        self._opening_preview = guild, cards, names
+                except Exception as exc:
+                    r.log.event("opening_preview_skip", reason=str(exc))
             self.opening_map = r.book.opening_preview = True
             self._tap_wait(s, (68, 625, 34, 28), "地图（开局先查看两位首领）")
             return
@@ -1421,8 +1571,7 @@ class Walk:
         by_name = selection != "auto" and any(isinstance(x, str) for x in selection)
         if selection == "auto" or by_name:
             if self.pick_auto is None:
-                cards = CD.pick_cards(r.book, s.img)
-                names = [self.chars.identify(c.fp, c.role, c.attr)[0] for c in cards]
+                cards, names = self._read_opening_cards(s.img)
                 if guild and self.chars.path and all(names) and len(set(names)) == len(names):
                     openings.observe(root, guild, names)
                 if recommended:
@@ -1441,16 +1590,7 @@ class Walk:
                                    f"名单上认出来的是：{'、'.join(n for n in names if n) or '（一个都没认出来）'}。请检查公会开局设置。")
                     r.log.say("      开局 3 人按" + ("公会推荐" if recommended else "手动设置") + "选：" + "、".join(shown(i) for i in idx))
                 else:
-                    weights = self._tag_weights("normal", None, 1)
-                    idx = ST.choose_start([(c.role, c.attr) for c in cards], names=names, tags=[self.chars.tags(x) for x in names],
-                                          atks=[self.chars.atk(x) for x in names],
-                                          funcs=[self.chars.role_as(x) for x in names], aids=[self.chars.aid(x) for x in names],
-                                          unlisted=[self.chars.owns(x) is False for x in names],
-                                          positions=[self.chars.pos(x) for x in names],
-                                          abilities=[self._tag_profile(x, weights) for x in names],
-                                          road_learned=True,
-                                          boss_guides=[self._tag_guide(self.counters[b]) for b in self.bosses if b in self.counters])
-                    waiting, result = self._combined_reward("opening", names, fallback=idx) if all(names) else (False, None)
+                    idx, waiting, result = self._opening_choice(guild, n, cards, names)
                     if waiting:
                         return
                     model_pick = result[0] if result else None
@@ -1474,6 +1614,7 @@ class Walk:
             pick: tuple[int, ...] = tuple(self.pick_auto)
         else:
             pick = self.pick
+        self._clear_opening()
         if n >= len(pick):
             raise Halt(f"设置里的开局人选只有 {len(pick)} 个，不够 3 个")
         cells = {c.index: c for c in TM.pick_cells(s.img)}
@@ -1637,6 +1778,7 @@ class Walk:
         r.wait_leave(s.page)
 
     def _on_map(self, s: Seen) -> None:
+        self.arena_event = False
         r = self.r
         if not self.seen_confirm:
             if not self.resume:
@@ -1648,15 +1790,19 @@ class Walk:
             r.wait_leave(s.page, 20.0 * self.patience)
             return
         if self.opening_map:
-            if self.scout_step < 2 and self._scout_bosses(s):
+            if not self.want_retreat and self.scout_step < 2 and self._scout_bosses(s):
                 return
-            if self.survey and not self.opening_route_checked and not self.want_retreat:
-                self.opening_route_checked = True
+            survey_opening = self.survey and not self.opening_route_checked and not self.want_retreat
+            if survey_opening:
                 self.area = 1
+            self._precompute_opening()
+            if survey_opening:
+                self.opening_route_checked = True
                 survey = Survey(r, self.area, self.edge_thr)
                 rc = survey.opening_starts(s.img)
                 if rc:
                     self._do_survey(s, rc, survey)
+                    self._precompute_opening()
                     return
                 r.log.say("      选人地图上的路线尚未点亮，邀请后再确认路线。")
             if self.want_retreat:
@@ -1809,6 +1955,7 @@ class Walk:
         why = TR.boss_verdict(self.bosses, self.reroll["boss_want"] if self.tier.reroll else [], self.boss_avoid)
         if why and not self.took_over:  # 中途补情报用于后续编队，不用开局筛选条件重开
             self.want_retreat, self.restart = True, True
+            self._clear_opening()
             self.why_retreat = why
             r.log.say(f"      {self.why_retreat}：撤退重开。")
             r.log.event("scout_restart", bosses=list(self.bosses))
@@ -2385,8 +2532,8 @@ class Walk:
 
     def _find_card(self, s: Seen, tb: dict[str, Any], u: ST.Unit) -> Any:
         """名单上现在看得见的卡里，哪一张是 u（按头像认，翻过页、位置差几个像素都不怕）。看不见返回 None。"""
+        cards = CD.list_cards(self.r.book, s.img, True)
         if "by_name" in tb:
-            cards = CD.list_cards(self.r.book, s.img)
             fp = tb["by_name"].get(u.name)
             matches = [c for c in cards if CD.same_card(c.fp, fp) >= CD.FP_SAME] if fp is not None else []
             if not matches:
@@ -2398,11 +2545,11 @@ class Walk:
             return None
         fp = tb["pool"][u.key[4]][2].fp
         if tb.get("joint"):
-            matches = [c for c in CD.list_cards(self.r.book, s.img)
+            matches = [c for c in cards
                        if CD.same_card(c.fp, fp) >= CD.FP_SAME]
             return matches[0] if len(matches) == 1 else None
         best, score = None, 0.0
-        for c in CD.list_cards(self.r.book, s.img):
+        for c in cards:
             v = CD.same_card(c.fp, fp)
             if v > score:
                 best, score = c, v
@@ -2412,7 +2559,7 @@ class Walk:
         """名单上现在看得见的卡，在这个页签里各排第几张（按头像对回看名单时记下的那些卡）。"""
         known = [(k, c.fp) for t, k, c in tb["pool"] if t == tab]
         out = []
-        for c in CD.list_cards(self.r.book, s.img):
+        for c in CD.list_cards(self.r.book, s.img, True):
             best = max(known, key=lambda e: CD.same_card(c.fp, e[1]), default=None)
             if best is not None and CD.same_card(c.fp, best[1]) >= CD.FP_SAME:
                 out.append(best[0])
@@ -2423,7 +2570,7 @@ class Walk:
         返回 False = 翻了好多次还是找不到，放弃这张卡。"""
         tb["seek"] += 1
         if "by_name" in tb:
-            visible = tuple(c.fp for c in CD.list_cards(self.r.book, s.img))
+            visible = tuple(c.fp for c in CD.list_cards(self.r.book, s.img, True))
             previous = tb.get("seek_at")
             stalled = previous is not None and len(previous) == len(visible) and all(
                 CD.same_card(a, b) >= CD.FP_SAME for a, b in zip(previous, visible))
@@ -2483,8 +2630,6 @@ class Walk:
                                  pvp=self.chars.is_pvp(name),
                                  effective=any(CD.same_card(c.fp, e) >= CD.FP_SAME for e in eff),
                                  abilities=self._tag_profile(name, weights)))
-            if name and not self.chars.knows(name):
-                self.no_info.add(name)
         units = ST.distinct_units(units)
         return units
 
@@ -2939,6 +3084,7 @@ class Walk:
                 joint["combined_job"] = key, None, None
                 self._relay_skip(joint, str(exc), stage=stage)
                 return RelayStatus.INPUTS
+            self._report_lineup_inputs(names, opening)
             can_judge = opening.stage is not None and not opening.state.get("partial_inputs")
             if not can_judge and (judge or self.mzq_relay_required):
                 reason = "任务未唯一确认" if opening.stage is None else self._partial_review_reason(mods, opening)
@@ -3008,11 +3154,19 @@ class Walk:
             if (len(ordered) != count or any(len(team) != 5 for team in ordered)
                     or len({n for team in ordered for n in team}) != 5 * count or selected.get("simulations", 0)):
                 raise ValueError("组合接力队伍人数、占用或推断方式有误")
+            used = selected.get("verified_rows", count) if selected.get("judge") == "mzq" else count
+            if self.area == 5 and not self.attempt and 1 <= used < count:
+                ordered = ordered[:used]
             plans = self._relay_plans(joint["rows"], ordered)
         except Exception as exc:
             joint["combined_job"] = key, None, None
             self._relay_skip(joint, str(exc), stage=stage)
             return RelayStatus.INPUTS
+        if len(ordered) < count:
+            count = len(ordered)
+            self.boss_extra = count - self._boss_teams_base()
+            self.mzq_relay_required = count > 1
+            self.r.log.say(f"      五区首领 MZQ 已验证前 {count} 队通关，后续队伍留空。")
         joint.update(plans=plans, combined_relay=True, team_count=count,
                      team_source=selected.get("source") or "offline", team_judge=selected.get("judge"))
         quest = opening.state.get("quest_id")
@@ -3283,6 +3437,8 @@ class Walk:
                         and all(gap <= cap for gap, cap in zip(gaps, limits))
                         and (not requires_heal or sum(ST.can_heal(u) for u in team) >= healer_count))
 
+            if self.battle_kind == "normal":
+                tb["road_previous"] = self._road_prior_names(units, members)
             waiting, combined = ((False, plan) if combined_relay else
                                  self._combined_lineup(tb, units, plan, tweak2, targets, side=side))
             if waiting:
@@ -3387,7 +3543,7 @@ class Walk:
             elif est is not None:
                 source_label += "，MZQ 已试打，保留规则队"
             else:
-                source_label += "，未经 MZQ 裁决"
+                source_label += "，跳过 MZQ" if self.battle_kind == "normal" else "，未经 MZQ 裁决"
             if team_source == "rules" and team_judge != "mzq":
                 source_label += f"；{PROFILE_CN[plan.profile]}"
             if rule_based:
@@ -3561,6 +3717,9 @@ class Walk:
                 card = self._find_card(s, tb, u)
                 if card is None:                                 # 这张卡不在现在这一屏：翻到它那一屏去
                     if (tb.get("named_direct") and tab == "all") or not self._seek_card(s, tb, u, is_boss):
+                        r.log.event("team_card_lost", role=u.role, attr=u.attr, name=u.name, act=act,
+                                    tab=tab, team_no=tb.get("boss_tab"), seek=tb.get("seek"))
+                        r.log.say(f"      未能唯一定位角色卡「{u.name or what}」，当前页签「{TAB_CN[tab]}」。")
                         if tb.get("named_direct"):
                             self._named_rescan("card_missing_or_ambiguous")
                             return
@@ -3568,7 +3727,6 @@ class Walk:
                             self._joint_boss_fallback("card_missing_or_ambiguous")
                             return
                         r.log.shot(s.img, "team_card_lost", png=True)
-                        r.log.event("team_card_lost", role=u.role, attr=u.attr, name=u.name, act=act)
                         if tb.get("verify_members"):
                             tb["missing_model_card"] = True
                         else:
@@ -3710,7 +3868,7 @@ class Walk:
             guess = [g["guess"] for g in reads if not g["name"] and g["guess"]]
             r.log.shot(s.img, "join_name_unread", png=True)
             r.log.say(f"      「角色加入」里有 {len(rows) - len(ok)} 行名字没认出来"
-                      + (f"（读到的是 {'、'.join(guess)}，正式名单里没有：是新角色的话先点一次菜单 17「更新角色」）" if guess else "") + "，画面已存下来。")
+                      + (f"（读到 {'、'.join(guess)}，未匹配名单。新角色可在「其他 → 更新角色资料」更新名单）" if guess else "") + "，画面已存下来。")
         r.log.event("joined", names=out, rows=len(rows), raw=raw)
 
     def _recruit_names(self, s: Seen, cards: list, offsets=(0, 0, 0)) -> list:
@@ -3773,8 +3931,7 @@ class Walk:
             if getattr(self, "combined_policy", None) is not None:
                 self.road_enemy_count = 1 if got["bar"] else EN.road_enemy_count(s.img)
             if self.learning_enemy and self.advisor is not None:
-                self.enemy_stage = self.advisor.stage(self.learning_enemy, self.area or None,
-                                                      levels=self.enemy_levels, maximum_hp=self.enemy_max_hp)
+                self.enemy_stage = self._observed_stage()
         self.tweak = self._enemy_guide(self.enemy)
         self.targets = (self.tweak or {}).get("targets") or ("single" if got["bar"] else "multi")      # 对策表里写了的（多部位、带小怪）以表为准
         self.weak = CD.weak_attr(r.book, s.img) if got["bar"] else None           # 名字那一栏“弱点”后面有属性图标就是它怕的属性（一条横线 = 没有）
@@ -3888,12 +4045,27 @@ class Walk:
             self.r.log.say(f"      MZQ 动作对照通过，补录 {len(verified)} 项国服技能替换。")
         return verdicts
 
+    def _road_prior_names(self, units, members):
+        """Use the member bar, never infer occupants from the planned team."""
+        if (self.battle_kind != "normal" or self.attempt or self.tries or self.battles < 1
+                or self.unknown_joins or self.run_unnamed or len(members) != 5):
+            return ()
+        count = sum(m is not None for m in members)
+        if count != 5 and not (count == 3 and self.area == 1 and self.battles == 1):
+            return ()
+        seen = self._road_members(members, {})
+        if not seen or set(seen) != {u.name for u in units if u.selected}:
+            return ()
+        if count == 3 and (len(self.last_team) != 3 or set(self.last_team) != set(seen)):
+            return ()
+        return tuple(sorted(seen))
+
     def _combined_lineup(self, tb, units, rule, tweak, targets, *, side=None):
         policy = getattr(self, "combined_policy", None)
         if policy is None or self._multi_boss():
             return False, None
         stage = self._combined_stage(policy)
-        task_area = self.area
+        task_area = self._task_area(stage)
         # V5.3 同规模普通敌阵在三区至五区的怪物组合一致。实机后两区也会显示 Lv.380。
         # 只借用同等级的整组候选，绝不把它当作已确认的任务。
         if (stage is None and self.battle_kind == "normal" and self.area in (4, 5)
@@ -3920,6 +4092,11 @@ class Walk:
                                  enemy_count=getattr(self, "road_enemy_count", None), battle=self.battle_kind)
                 tb["combined_missing"] = True
             return False, None
+        if (self.battle_kind == "normal" and not self.attempt and not self.tries
+                and not area_estimate and task_area == self.area and tb.get("road_previous")
+                and isinstance(stage, tuple) and len(stage) > 1
+                and not mods.get("offline_partial_roster") and "verified_relics" in mods):
+            mods = dict(mods, road_previous=tb["road_previous"], road_battle=self.battles + 1)
         borrowed = frozenset(u.name for u in units if u.unlisted and u.name in names)
         evidence = policy.evidence_key(self.advisor, names)
         key = journey_combined.fingerprint((self.battles, self.attempt, self.area, stage, area_estimate,
@@ -3957,7 +4134,9 @@ class Walk:
                                      enemy_count=self.road_enemy_count, enemy_levels=self.enemy_levels,
                                      candidates=len(stage))
                     self.r.log.say(f"      普通战敌阵未匹配，L1/L2 按本区 {len(stage)} 个候选离线配队，跳过 MZQ。")
-                if task_area != self.area:
+                if task_area != self.area and self.battle_kind == "extreme":
+                    self.r.log.say(f"      斗技场敌阵匹配 {task_area} 区任务 {stage}，地图仍在 {self.area} 区。")
+                elif task_area != self.area:
                     opening.state.update(partial_inputs=True, proxy_area=task_area)
                     self.r.log.say(f"      {self.area} 区普通战显示 Lv.380，借用三区同规模敌阵离线估算。")
                 if self.battle_kind in ("extreme", "boss"):
@@ -3967,11 +4146,7 @@ class Walk:
                 self.r.log.say(f"      L1/L2 跳过。{exc}。")
                 tb["combined"] = key, None, None
                 return False, None
-            excluded = sorted(set(names) - set(opening.names.values()))
-            panels = opening.state.get("l1_state", {}).get("panel_sources", {})
-            if excluded or panels.get("unavailable"):
-                self.r.log.event("combined_roster_excluded", n=self.battles + 1,
-                                 unmapped=excluded, missing_panels=panels.get("unavailable", []))
+            self._report_lineup_inputs(names, opening)
             future = policy.nominate(opening) if eligible is None else policy.nominate(opening, eligible=eligible)
             tb["combined"] = saved = key, opening, future
         _, opening, result = saved
@@ -3993,6 +4168,9 @@ class Walk:
         answer = result.result()
         if not answer or not answer.get("team") or answer.get("source") != "l1l2":
             return False, None
+        if projected := answer.get("projected_units"):
+            self._report_inputs("单队按已读练度折算基础属性，技能窗口仍用参考值",
+                                [opening.names[str(uid)] for uid in projected if str(uid) in opening.names])
         if self.attempt and not self._retry_proposals(opening, answer, relay=False, log=False):
             waiting, source, formation = self._combined_offline_retry(tb, key, opening)
             if waiting or not formation:
@@ -4036,7 +4214,14 @@ class Walk:
         requested = [u.name for u in plan.team]
         quest = opening.state.get("quest_id")
         tb.update(team_source=picked.get("source") or "offline", team_judge=picked.get("judge"))
+        task_source = ("area_estimate" if opening.state.get("road_area_estimate") else
+                       "proxy_area" if opening.state.get("proxy_area") else
+                       "candidate_set" if opening.state.get("road_quests") else
+                       "matched" if quest else "unknown")
         self.r.log.event("combined_plan", n=self.battles + 1, area=self.area, quest=quest,
+                         task_source=task_source, battle=self.battle_kind, resumed=self.took_over,
+                         wave=opening.state.get("wave"), enemy_count=getattr(self, "road_enemy_count", None)
+                         if self.battle_kind == "normal" else None,
                          alpha_snapshot_id=opening.state.get("alpha_snapshot_id"),
                          team=requested, opening=key, attempt=self.attempt,
                          source=picked.get("source"), judge=picked.get("judge"),
@@ -4274,12 +4459,12 @@ class Walk:
             sources = ("replacement", "rules") if source == "replacement" else (source,)
             first_count = sum(model.partition("_")[0] in sources for model in previous)
             added = 0
-            limit = 3 - first_count
+            limit = 3 - (len(proposals) if review.get("rescue_round") else first_count)
             if limit <= 0:
                 return
             for names, formation in candidates:
                 signature = self._proposal_signature(names, False)
-                if signature not in seen and set(names) <= eligible:
+                if signature not in seen and len(set(names)) == 5 and set(names) <= eligible:
                     seen.add(signature)
                     added += 1
                     number = first_count + added
@@ -4296,13 +4481,11 @@ class Walk:
                 self.r.log.event("combined_reserve_skip", **context, source=source, reason=str(exc))
                 continue
             add(source, (([opening.names[str(uid)] for uid, _ in formation], formation) for formation in ranked))
-        if alternatives is not None:
+        if alternatives is not None and not review.get("rescue_round"):
             add("replacement", (proposal for _, proposal in alternatives(eligible, previous | proposals)))
         return proposals
 
     def _extreme_mzq_fallback(self, answer, context, failed):
-        # 都未通关时没有可比较的通关时间，优先从模型队里选。
-        failed = {k: v for k, v in failed.items() if k.partition("_")[0] == "l1l2"} or failed
         use_hp = all(result.enemy_remaining_hp is not None for _, result in failed.values())
 
         def rank(entry):
@@ -4321,6 +4504,22 @@ class Walk:
         self.r.log.event("combined_extreme_fallback", **context, selected=model, team=names,
                          ranking="enemy_remaining_hp" if use_hp else "damage", evidence=AD.brief(result))
         return False, dict(answer, source=model.partition("_")[0], judge="mzq", team=formation)
+
+    @staticmethod
+    def _winning_relay_size(result, count):
+        """Only omit reserves after a confirmed kill with every enemy slot depleted."""
+        rows = result.get("rows")
+        if not isinstance(rows, list) or not 0 < len(rows) < count:
+            return count
+        if any(not isinstance(row, dict) or row.get("win") is not (i == len(rows) - 1)
+               for i, row in enumerate(rows)):
+            return count
+        remaining = rows[-1].get("remaining")
+        if not isinstance(remaining, list) or not remaining or not all(
+                isinstance(slot, (list, tuple)) and len(slot) == 2 and type(slot[1]) is int and slot[1] == 0
+                for slot in remaining):
+            return count
+        return len(rows)
 
     def _combined_mzq_choice(self, store, key, opening, answer, *, relay_teams=0, alternatives=None, supplement=False):
         quest = opening.state["quest_id"]
@@ -4348,12 +4547,27 @@ class Walk:
             timeout = MZQ_RELAY_DECISION_TIMEOUT if relay else MZQ_DECISION_TIMEOUT
             review = store["combined_judge"] = dict(key=key, until=time.monotonic() + timeout,
                                                     proposals=distinct, job=None)
+        rescue_round = review.get("rescue_round", 0)
         if "previous" in review:
-            context["phase"] = "supplement"
+            context["phase"] = f"rescue_{rescue_round}" if rescue_round else "supplement"
 
         def pending():
             self._waiting_combined_review = True
             return True, None
+
+        def schedule_rescue(all_failed):
+            ids = {uid for uid, name in opening.names.items() if name in review["eligible"]}
+            tried = review["tried"] | {frozenset(str(uid) for uid, _ in formation)
+                                      for (_, formation), _ in all_failed.values()}
+            (_, first), _ = all_failed.get("l1l2", next(iter(all_failed.values())))
+            lead = tuple(str(uid) for uid, _ in first)
+            reserve = self.combined_policy.nominate_single_rescue(opening, ids, tried, lead=lead, limit=3)
+            review.update(previous=all_failed, proposals={}, job=None, reserve=reserve,
+                          rescue_round=rescue_round + 1, until=time.monotonic() + MZQ_DECISION_TIMEOUT)
+            for field in ("prepared", "eligibility", "limit"):
+                review.pop(field, None)
+            self.r.log.say(f"      MZQ 单队救场第 {rescue_round + 1} 轮，已试 {len(all_failed)} 队。")
+            return pending()
 
         try:
             job = review["job"]
@@ -4372,6 +4586,7 @@ class Walk:
                 if not isinstance(outcomes, (list, tuple)) or not tested or len(outcomes) != len(tested):
                     raise AD.Incomparable("MZQ 返回的候选结算数不符")
                 winners = []
+                used_rows = {}
                 lines = []
                 for model, result in zip(tested, outcomes, strict=True):
                     try:
@@ -4388,8 +4603,10 @@ class Walk:
                     lines.append(f"{label} {status} {frames / AD.BATTLE_FPS:.2f} 秒")
                     if win:
                         winners.append((frames, model))
+                        if relay and self.area == 5 and not self.attempt:
+                            used_rows[model] = self._winning_relay_size(result, relay_teams)
                 chosen = min(winners, key=lambda winner: (
-                    winner[0], winner[1].partition("_")[0] != "l1l2",
+                    used_rows.get(winner[1], relay_teams), winner[0], winner[1].partition("_")[0] != "l1l2",
                 ))[1] if winners else None
                 source = chosen.partition("_")[0] if chosen else None
                 # 没有模型对照不能证明规则更快，也不能判定所有候选均失败。
@@ -4408,8 +4625,8 @@ class Walk:
                     self.r.log.say(f"      MZQ {title}。" + "，".join(lines) + "。")
                 model_frames = min((frames for frames, key in winners if key.partition("_")[0] == "l1l2"),
                                    default=None)
-                if chosen and source != "l1l2" and model_frames is not None:
-                    delta = model_frames - min(frames for frames, _ in winners)
+                if chosen and source != "l1l2" and model_frames is not None and used_rows.get(chosen, relay_teams) == relay_teams:
+                    delta = model_frames - next(frames for frames, key in winners if key == chosen)
                     self.r.log.say(f"      规则方案比最快 L1/L2 方案快 {delta / AD.BATTLE_FPS:.2f} 秒，采用规则方案。")
                 self.r.log.event(event, **context, tested=tested,
                                  evidence=outcomes if relay else [AD.brief(row) for row in outcomes],
@@ -4437,21 +4654,29 @@ class Walk:
                         tried.update(frozenset(names_to_ids[name] for name in names if name in names_to_ids)
                                      for (names,) in self._failed_signatures(relay=False))
                         reserve = self.combined_policy.nominate_single_reserves(opening, ids, tried)
-                        review.update(previous=failed, proposals={}, job=None, reserve=reserve, eligible=eligible,
+                        review.update(previous=failed, proposals={}, job=None, reserve=reserve, eligible=eligible, tried=tried,
                                       until=time.monotonic() + MZQ_DECISION_TIMEOUT)
                         review.pop("prepared")
                         review.pop("eligibility", None)
                         review.pop("limit", None)
                         return pending()
+                    if (not relay and supplement and not rescue_round and self.area == 3
+                            and self.battle_kind == "boss" and "previous" in review):
+                        all_failed = review["previous"] | failed
+                        if len(all_failed) >= SINGLE_RESCUE_REQUIRED_LOSSES:
+                            return schedule_rescue(all_failed)
                     if not relay and self.battle_kind == "extreme":
                         return self._extreme_mzq_fallback(answer, context, review.get("previous", {}) | failed)
-                    if (not relay and len(review.get("previous", {})) + len(tested) < 3
+                    if (not relay and not supplement and len(tested) < 3
                             and not self._can_escalate_relay(opening.names.values())):
                         raise AD.Incomparable("可试打单队不足三套，不能据此撤退")
                     stage_label = f"{RELAY_COUNT_CN[relay_teams]}接力" if relay else "单队试打"
                     raise NoMZQWin(f"MZQ {stage_label}未通关")
                 slot = "teams" if relay else "team"
-                return False, dict(answer, source=source, judge="mzq", **{slot: review["proposals"][chosen][1]})
+                selection = dict(answer, source=source, judge="mzq", **{slot: review["proposals"][chosen][1]})
+                if relay:
+                    selection["verified_rows"] = used_rows.get(chosen, relay_teams)
+                return False, selection
             if job is not None:
                 return pending()
             if "prepared" not in review:
@@ -4465,8 +4690,6 @@ class Walk:
                             raise AD.Incomparable("补试候选生成失败：" + review["reserve_error"])
                         if self.battle_kind == "extreme":
                             return self._extreme_mzq_fallback(answer, context, review["previous"])
-                        if len(review["previous"]) < 3 and not self._can_escalate_relay(opening.names.values()):
-                            raise AD.Incomparable("单队补试没有可用候选，不能据此撤退")
                         raise NoMZQWin("MZQ 单队试打未通关")
                 if "previous" in review:
                     limit = review.setdefault("limit", len(review["proposals"]))
@@ -4772,6 +4995,8 @@ class Walk:
         """这一场打完：先记进这一趟的战斗清单（小结里列“输了哪几场、哪几场最慢”用）；再把上场的队和结果按敌人记进账本
         （账本只记极难和单队打的首领战，五个人都认得出名字的）。"""
         self.tag_result = "win" if win else "lose"
+        self.pending_victory_gold = (victory_gold(self.battle_kind, self.last_game)
+                                     if win and self.last_game is not None and 0 <= self.last_game <= 90 else 0)
         actual = self.tag_attempts.get(1, {}).get("names")
         played = (self.boss_lineups.get(1, {}).get("team", []) if self.battle_kind == "boss"
                   else self.last_team if actual is None else [name or "?/?" for name in actual])
@@ -4845,6 +5070,7 @@ class Walk:
                 except (OSError, ValueError, SubprocessError) as exc:
                     self._reward_accounts = {}
                     self.r.log.event("account_profile_error", error=str(exc))
+                    self.r.log.say("      账号能力评分读取失败，自有角色暂用通用能力评分。详情见运行记录。")
             panel = self._reward_accounts.get(name)
             if panel and not panel["borrowed"]:
                 scores = panel["scores"]
@@ -4912,11 +5138,18 @@ class Walk:
             missing.append("阿尔法强化未核对")
         return "、".join(missing) or "开战输入不完整"
 
+    def _task_area(self, stage):
+        if getattr(self, "arena_event", False) and self.battle_kind == "extreme" and isinstance(stage, str):
+            match = re.search(r"\|a([1-5])$", stage)
+            if match:
+                return int(match[1])
+        return self.area
+
     def _combined_stage(self, policy):
         enemy = self._learning_enemy()
         stage = self._battle_stage(enemy)
         if (stage is not None and self.advisor is not None
-                and policy.exact_task(self.advisor.inputs, stage, self.battle_kind, self.area)):
+                and policy.exact_task(self.advisor.inputs, stage, self.battle_kind, self._task_area(stage))):
             return stage
         count = getattr(self, "road_enemy_count", None)
         if self.battle_kind == "normal":
@@ -6011,7 +6244,7 @@ class Walk:
                     reason = ("按当前练度和可组队的战斗潜力选人" if combat["candidates"][pick]["scores"] is not None
                               else "能力未核实，按识别与持有状态选人")
                     r.log.event("recruit_model_unavailable", area=self.area, col=self.col, options=names, reason=unavailable)
-                    r.log.say(f"      {unavailable}，按当前阵容的战斗潜力选人。")
+                    r.log.say(f"      {unavailable}，{reason}。")
                 decision_source = self._say_reward_pick("recruit", names, pick, details, model_pick=model_pick)
                 r.log.event("journey_decision", decision="recruit", options=names, pick=pick, method=source,
                             decision_source=decision_source, recruit_combat=combat, **details)
@@ -6200,11 +6433,13 @@ class Walk:
                     return
                 model_pick = result[0] if result else None
                 method = "combined" if result else "journey"
+                review_started = time.perf_counter()
                 result = journey_inputs.resolve_route_reward(self, "mark", marks, result=result, offers=offers, pools=pools)
                 if result is None:
                     method = "rules"
                 if result:
                     pick, details = result
+                    details = dict(details, route_review_ms=round((time.perf_counter() - review_started) * 1000, 2))
                     why = "按各属性可抽角色的平均行程收益"
                     values, self._mark_trial_status = {}, method
                     decision_source = self._say_reward_pick("mark", marks, pick, details, model_pick=model_pick)
@@ -6277,6 +6512,9 @@ class Walk:
                                   delta_estimated=read["id"] is None and read["delta"] is None, thresholds=crossed)
                     r.log.say(RL.reward_preview(option, read["slot"]))
                 decision_source = self._say_reward_pick("relic", ids, pick, details, model_pick=model_pick)
+                shadow = relic_shadow.observe(details, options, pick)
+                r.log.event("relic_shadow", area=self.area, col=self.col, battle_no=self.battles,
+                            method=method, **shadow)
                 if result:
                     r.log.event("journey_decision", decision="relic", options=features, pick=pick, method=method,
                                 decision_source=decision_source, **details)
@@ -6437,6 +6675,9 @@ class Walk:
             self.r.log.say(f"      这家商店：{note}。（{why}）")
             done = {"area": self.area, "bought": [list(b) for b in sh["bought"]], "refreshes": sh["refreshes"], "spent": sh["spent"],
                     "coins": sh["coins"], "skipped": [list(k) for k in sh["skip"]], "why": why}
+            done.update(start_coins=sh.get("start_coins"), unresolved=bool(sh.get("unresolved")),
+                        refresh_cost=sh.get("refresh_cost", 0),
+                        purchase_points=sum(ST.SHOP_POINTS.get(item[0], 0) for item in sh["bought"]))
             self.shops.append(done)
             self.r.log.event("shop_done", **done)
         self._tap_wait(s, BOX["shop.close"], "关闭（商店逛完了）")
@@ -6495,6 +6736,50 @@ class Walk:
         self.r.swipe(s, start, end, why, duration=0.5, hold_end=0.3)
         self.r.pause(self.beat + 0.3 * self.patience)
 
+    def _shop_series(self, sh):
+        """已确认账本优先，购买回执滞后时从本次进店的点数接着估。"""
+        book = getattr(self.relics, "book", None)
+        levels = dict(self.series)
+        if book is None:
+            sh.setdefault("entry_levels", levels.copy())
+            sh.setdefault("entry_count", 0)
+            return levels
+        if "entry_levels" not in sh:
+            for code, name in CD.SERIES_CN.items():
+                if code and name in book.exact:
+                    levels[code] = book.points[name]
+                elif code and book.points.get(name, 0):
+                    levels[code] = max(levels.get(code, 0), book.points[name])
+            sh["entry_levels"] = levels.copy()
+            sh["entry_count"] = len(book.entries)
+        levels = sh["entry_levels"].copy()
+        receipts = [e for e in book.entries[sh["entry_count"]:] if e["source"] == "购买"]
+        bought = [item for item in sh["bought"] if item[0] == "relic"]
+        for _, stars, series, _, _ in bought:
+            if series:
+                levels[series] = levels.get(series, 0) + stars
+        if len(receipts) == len(bought):
+            for code, name in CD.SERIES_CN.items():
+                if code and name in book.exact:
+                    levels[code] = book.points[name]
+        return levels
+
+    def _shop_role_order(self) -> list[str]:
+        order = list(shopplan.SHOP_ROLE_ORDER)
+        if not self.run_units:
+            return order
+        try:
+            owned = self.chars.owned()
+            if not owned:
+                return order
+            have = Counter(AB.official_role(name) for name in self.run_units)
+            left = Counter(AB.official_role(name) for name in owned if name not in self.run_units)
+        except (AttributeError, OSError, ValueError, TypeError):
+            return order
+        if not any(have[r] for r in order) or not any(left[r] for r in order):
+            return order
+        return sorted(order, key=lambda r: (not left[r], have[r]))
+
     def _on_shop(self, s: Seen) -> None:
         """扫全当前批次后按期望选一步，每次操作后回主循环重新看。"""
         r = self.r
@@ -6545,7 +6830,7 @@ class Walk:
             self._on_bought(next_screen)
             return
         again = SH.read_shop(r.book, next_screen.img)
-        steady = again.rows == view.rows and [it.as_list() for it in again.items] == items
+        steady = again.coins == view.coins and again.rows == view.rows and [it.as_list() for it in again.items] == items
         if not steady or not view.rows or any(it.state == "unknown" or (it.state != "sold" and it.price is None) for it in view.items):
             sh["blur"] += 1                          # 还在动 / 商品还没显示全 / 有东西挡着：等一下再看
             if sh["blur"] <= 6:
@@ -6557,6 +6842,7 @@ class Walk:
         sh["blur"] = 0
         sh["pending"] = None
         if view.coins is not None:
+            sh.setdefault("start_coins", view.coins)
             sh["coins"] = view.coins
         at_top = len(view.rows) == 1 and abs(view.rows[0] - SH.ROW_TOP) <= 4
         expected = sh.pop("expected_shelf", None)
@@ -6611,12 +6897,29 @@ class Walk:
             self.shop_factor = seen_f
         can_refresh = view.refresh and not sh["no_refresh"]
         skip = tuple(sh["skip"])
+        levels = self._shop_series(sh)
         act, idx, why = None, None, ""
         if sh["scanned"] and catalog is not None and view.coins is not None:
             try:
+                banned = self.reroll["no_shop_areas"] if self.tier.reroll or self.reroll["no_shop_always"] else ()
+                auto_route = (self._auto_shop_route() and not self.took_over and self.tier.extreme != "avoid"
+                              and self.area_map is not None and self.area_map.complete
+                              and all(survey["ok"] for survey in self.surveys))
+                if auto_route and self.area < 5 and not hasattr(self, "_shop_history"):
+                    self._shop_history = last_shop_history(getattr(r.log, "dir", None))
+                history = getattr(self, "_shop_history", ())
+                forecast = shop_forecast(self.area, self.fights, self.tier.extreme == "avoid", banned,
+                                         auto_route=auto_route, history=history) if auto_route or banned else None
+                role_order = self._shop_role_order()
                 act, slot, why, sh["planner"] = shopplan.choose_shop_plan(
                     full_items, view.coins, can_refresh, sh["refreshes"], area=self.area, skip=skip,
-                    factor=self.shop_factor, refresh_max=self.shop_refresh_max, series_points=dict(self.series), planner=planner)
+                    factor=self.shop_factor, refresh_max=self.shop_refresh_max, series_points=levels, planner=planner,
+                    forecast=forecast, role_order=role_order)
+                r.log.event("shop_plan", area=self.area, items=full_items, coins=view.coins,
+                            can_refresh=can_refresh, refreshes=sh["refreshes"], refresh_max=self.shop_refresh_max,
+                            factor=self.shop_factor, series=levels, skip=skip, forecast=forecast,
+                            last_shop_history=history, role_order=role_order,
+                            act=act, slot=slot, why=why)
                 if act == "buy" and slot is not None and 0 <= slot < len(full_items):
                     target = full_items[slot]
                     idx = next((i for i, item in enumerate(items) if item == target), None)
@@ -6634,7 +6937,7 @@ class Walk:
                 r.log.say("      没有重新看到计划购买的商品，按眼前货架挑选。")
                 sh["catalog"], act = None, None
         if act is None:
-            series = {"series_points": dict(self.series)} if "series_points" in signature(ST.choose_shop).parameters else {}
+            series = {"series_points": levels} if "series_points" in signature(ST.choose_shop).parameters else {}
             act, idx, why = ST.choose_shop(items, view.coins, can_refresh, sh["refreshes"], self.area >= 5,
                                            skip, self.shop_rate, self.shop_factor, **series)
             if act != "buy" and not at_bottom and sh["swipes"] < SHOP_MAX_SWIPES:
@@ -6648,6 +6951,7 @@ class Walk:
                 sh["pending"] = None
         elif act == "refresh":
             sh["refresh_wait"] = True
+            sh["refresh_items"] = full_items if sh["scanned"] and sh.get("planner") else None
             self._tap_wait(s, BOX["shop.refresh"], f"更新商品（{why}）")
         else:
             self._shop_close(s, why)
@@ -6720,11 +7024,26 @@ class Walk:
             return
         cost, have = SH.read_refresh(r.book, s.img)
         ok = (r.book.has_mark(s.img, "refresh_alpha") and cost is not None and have is not None
-              and 0 < cost <= self.shop_refresh_max and have >= cost)
+              and 0 < cost <= self.shop_refresh_max and have >= cost
+              and sh["refreshes"] < len(ST.SHOP_REFRESH_COSTS))
+        if ok and sh.get("refresh_items"):
+            planner = sh["planner"]
+            expected = ST.SHOP_REFRESH_COSTS[sh["refreshes"]]
+            if cost != expected or have != sh["coins"]:
+                act = "leave"
+                if 0 <= have <= planner.coins and have == sh["coins"]:
+                    act = planner.decide(shopplan.goods_of(sh["refresh_items"], sh["skip"]), have,
+                                         sh["refreshes"], True, cost, self.shop_refresh_max).act
+                if act != "refresh":
+                    sh.update(no_refresh=True, refresh_wait=False)
+                    r.log.event("shop_refresh_replan", cost=cost, have=have, expected=expected, act=act)
+                    self._tap_wait(s, BOX["refresh.cancel"], "取消（实际刷新费用或余额改变，重新规划购买）")
+                    return
         if ok:
             if r.tap(s, BOX["refresh.ok"], f"确认（花 {cost} 阿尔法金币更新商品，手里有 {have:,}）") != "changed":
                 sh["refreshes"] += 1
                 sh["spent"] += cost
+                sh["refresh_cost"] = sh.get("refresh_cost", 0) + cost
                 sh["coins"] = have - cost
                 sh["refresh_wait"] = False
                 self._reset_shop_scan(sh)
@@ -6776,10 +7095,12 @@ class Walk:
             if waiting:
                 self._waiting_combined_reward = True
                 return None
+            review_started = time.perf_counter()
             result = journey_inputs.resolve_route_reward(self, "role_mark", roles, result=proposal, offers=offers, pools=pools,
                                                          fallback=fallback_index)
             if result is not None:
                 pick, details = result
+                details = dict(details, route_review_ms=round((time.perf_counter() - review_started) * 1000, 2))
                 source = self._say_reward_pick("role_mark", roles, pick, details, model_pick=proposal[0] if proposal else None)
                 self.r.log.event("journey_decision", decision="role_mark", options=roles, pick=pick,
                                  method="combined" if proposal else "journey", decision_source=source, **details)
@@ -6816,6 +7137,15 @@ class Walk:
         if coins is None or coins < SLOT_BET_COST:
             return 1, ("金币没读出来" if coins is None else f"金币只有 {coins:,}") + f"，不够押 {SLOT_BET_COST}，收手"
         return 2, f"押 {SLOT_BET_COST} 金币赌 4000（手里有 {coins:,}；只押这一次）"
+
+    def _observed_stage(self):
+        # 斗技场可能借用其他区域的敌阵。只放宽任务检索，地图进度保持原样。
+        area = self.area or None
+        if (getattr(self, "arena_event", False) and self.battle_kind == "extreme"
+                and len(self.enemy_levels) == 1 and self.enemy_max_hp):
+            area = None
+        return self.advisor.stage(self.learning_enemy, area, levels=self.enemy_levels,
+                                  maximum_hp=self.enemy_max_hp)
 
     def _on_event(self, s: Seen) -> None:
         r = self.r
@@ -6868,6 +7198,7 @@ class Walk:
             r.hand_over(s, f"事件「{EVENT_NAMES[ev]}」的默认选法是第 {pick} 项，但画面上只有 {len(btns)} 个选项，这一步请你来选")
             r.wait_leave(s.page, 15.0)
             return
+        self.arena_event = ev == "arena"
         self._tap_wait(s, choose_button(btns[pick - 1][1]), f"事件「{EVENT_NAMES[ev]}」：选第 {pick} 项", think=True)
 
     # ---- 主循环 ----

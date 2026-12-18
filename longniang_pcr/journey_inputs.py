@@ -110,7 +110,11 @@ def route(flow, *, opening=False):
     current_shop = flow.area_map and flow.plan and any(
         flow.area_map.rows.get(col, {}).get(row) == "shop" for col, row in flow.plan.path if col > flow.col
     )
-    possible_shop = flow.shop_buy and (current_area < 5 or current_shop or not (flow.area_map and flow.area_map.complete))
+    rules = getattr(flow, "reroll", {})
+    banned = rules.get("no_shop_areas", ()) if getattr(flow.tier, "reroll", False) or rules.get("no_shop_always") else ()
+    later_shop = any(zone not in banned for zone in range(current_area + 1, 6))
+    possible_shop = flow.shop_buy and (later_shop or (current_area not in banned and
+                                       (current_shop or not (flow.area_map and flow.area_map.complete))))
     return roster, encounters, bag, potential, bool(possible_shop)
 
 
@@ -325,19 +329,40 @@ def _review_opening(flow, options, result):
     scouts = [(area, name, flow._tag_guide(flow.counters[name]))
               for area, name in zip((3, 5), flow.bosses) if name in flow.counters]
     units = _opening_units(flow, options) if scouts else []
+    # Keep coverage dominant. Differentiate equally covered trios with the
+    # existing hard-fight ability scorer, normalized within each visible boss.
+    future = details.get("opening_future", {})
+    n = future.get("original_count",len(rows))
+    strengths = {}
+    raw = {}
+    for area, boss, guide in scouts:
+        scores = [strategy.team_score([units[i] for i in r["option"]], "boss",
+                  tweak=guide, side=guide.get("side"), targets=guide.get("targets"))
+                  for r in rows]
+        raw[area]=scores
+        peak = max(scores[:n])
+        strengths[area] = [min(1.,max(0., 1. - (peak - s) / max(50., abs(peak) * .5))) for s in scores]
     ranked = []
-    for row in rows:
+    for index, row in enumerate(rows):
         team = [units[i] for i in row["option"]] if scouts else []
         matches = []
         for area, boss, guide in scouts:
             coverage = _opening_boss_match(team, guide)
             matched = [need for need, covered in coverage.items() if covered]
-            bonus = OPENING_BOSS_CAP * (len(matched) / len(coverage)) if coverage else 0.
-            matches.append(dict(area=area, boss=boss, needs=list(coverage), matched=matched, bonus=bonus))
+            fit = strengths[area][index]
+            bonus = OPENING_BOSS_CAP * len(matched) / len(coverage) * (.65 + .35 * fit) if coverage else 0.
+            matches.append(dict(area=area, boss=boss, fit=fit, needs=list(coverage), matched=matched, bonus=bonus))
+            if future.get('collect_strengths'):
+                matches[-1]['raw'] = raw[area][index]
         boss_bonus = sum(boss["bonus"] for boss in matches)
         ranked.append(dict(row, points=row["points"] + boss_bonus, model_points=row["points"],
                            boss_bonus=boss_bonus, boss_matches=matches))
-    best = max(ranked, key=lambda row: (row["points"], tuple(row["option"]) == tuple(pick)))
+    best = max(ranked[:n], key=lambda r:(r["points"],tuple(r["option"])==tuple(pick)))
+    if future.get("original_count"):
+        ranked = [dict(r,opening_points=r["points"]) for r in ranked]
+    if future.get("status")=="complete" and tuple(best["option"])==tuple(future["baseline"]):
+        chosen = tuple(future["selected"])
+        best = next(r for r in ranked if tuple(r["option"])==chosen)
     return best["option"], dict(details, decisions=ranked, opening_review=dict(
         model_pick=pick, boss_cap=OPENING_BOSS_CAP, total_cap=2 * OPENING_BOSS_CAP))
 
@@ -414,6 +439,9 @@ def resolve_route_reward(flow, decision, options, *, result=None, offers=None, p
     else:
         pick, details = result
         if decision == "relic" and rows:
+            if has_shop:
+                from .relic_shop import reprice
+                details = reprice(flow, bag, encounters, details)
             pick, details = _rescore_model_relics(bag, options, pick, details, projected,
                                                   progress_possible, encounters, remaining, has_shop=has_shop)
         elif modes and rows:
@@ -443,8 +471,8 @@ def _rescore_model_relics(bag, options, pick, details, projected, progress_possi
         after = bag.add(series, stars, item)
         unlocks = bag.next_unlock(after, series)
         progress, unlock_value = bag.set_gains(after, series)
-        if not progress_possible:
-            progress = 0.
+        outlook = policy.tier_outlook(bag, after, series, encounters, has_shop) if progress_possible else 0.
+        progress = progress + outlook if progress_possible else 0.
         supplemental = relay["offers"][i] if relay is not None else {}
         relay_gain = _scaled_relay_gain(supplemental.get("battle_gain", 0.))
         estimates = _battle_estimates(row)
@@ -469,14 +497,37 @@ def _rescore_model_relics(bag, options, pick, details, projected, progress_possi
         ranked.append(dict(row, points=row["points"] + relay_gain + bonus + progress + utility_bonus,
                            model_points=row["points"], utility_bonus=utility_bonus,
                            relay_boss_gain=relay_gain, unlocks=unlocks, set_unlock_value=unlock_value,
-                           battle_gain=battle_gain, set_progress=progress, set_unlock_bonus=bonus,
-                           series=series, route_battles=route_battles))
+                           battle_gain=battle_gain, set_progress=progress, tier_outlook=outlook, set_unlock_bonus=bonus,
+                           id=item, series=series, route_battles=route_battles))
 
     best = policy.rank_relic_offers(ranked, pick)
-    details = dict(details, decisions=ranked, relic_model_pick=pick)
+    details = dict(details, decisions=ranked, relic_model_pick=pick,
+                   relic_same_effect=_relic_same_effect(ranked, bag))
     if relay is not None:
         details["relay_reward"] = dict(model_pick=pick, **relay)
     return best, details
+
+
+def _relic_same_effect(offers, bag):
+    """Record ordinary variants with the same effect family for paired review."""
+    catalog = relics.catalog()["items"]
+    groups = {}
+    owned_points = dict(bag.points)
+    for offer in offers:
+        item = str(offer["id"])
+        if item not in catalog or not 10000 < int(item) < 40000:
+            continue
+        family = int(item) % 10000
+        groups.setdefault((offer["series"], family), []).append(offer)
+    return [
+        dict(series=series, family=family,
+             before=owned_points.get(series, 0) if series in bag.exact else None,
+             offers=[dict(id=o["id"], points=catalog[str(o["id"])]["points"],
+                          effect=catalog[str(o["id"])]["effect"], unlocks=o["unlocks"],
+                          route_clear=o.get("route_clear"), boss_clear=o.get("boss_clear"),
+                          model_points=o["model_points"]) for o in rows])
+        for (series, family), rows in groups.items() if len({str(o["id"]) for o in rows}) > 1
+    ]
 
 
 def resolve_recruit(flow, names, offers, preferred, result):
@@ -558,6 +609,8 @@ def _fielded_l1l2_review(flow, names, candidates, rows, details, encounters):
     normal_seconds = {i: sum(by_quest[i][q]["seconds"] * w for q, w in normal_weights.items())
                       for i in candidates} if normal_weights else {}
 
+    # An unfielded recruit cannot claim the performance of an existing lineup.
+    # Compare actual deployments before ownership or mark-pool thinning.
     chosen = None
     safe = candidates
     if hard_clear:
@@ -573,6 +626,14 @@ def _fielded_l1l2_review(flow, names, candidates, rows, details, encounters):
         if ("normal" in fielded[fastest]
                 and round(normal_seconds[second] - normal_seconds[fastest], 12) >= RECRUIT_NORMAL_SPEED_MIN_GAP):
             chosen, reason = fastest, "l1l2_normal_speed"
+    if chosen is None and hard_weights and not any(rows[i].get("relay_battles") for i in candidates):
+        deployed = [i for i in safe if fielded[i] & hard_kinds and all(
+            by_quest[i][q]["win"] >= by_quest[candidates[0]][q]["win"] - .005 for q in common_quests)]
+        if deployed and not fielded[candidates[0]] and all(
+                rows[i]["points"] <= rows[candidates[0]]["points"] for i in candidates):
+            best = max(deployed, key=lambda i: rows[i]["points"])
+            if rows[candidates[0]]["points"] - rows[best]["points"] <= 20:
+                chosen, reason = best, "fielded_close"
     if chosen is None:
         return None
 
@@ -686,7 +747,8 @@ def reward(flow, decision, options, *, fallback=None, pools=None, preferred=()):
         reference = flow.combined_policy.reference.get("relics")
         cn_relics = getattr(getattr(flow.advisor, "inputs", None), "cn", {}).get("relics")
         if any((reference is not None and item not in reference and str(item) not in reference)
-               or (cn_relics is not None and item not in cn_relics) for item in relic_items):
+               or (cn_relics is not None and cn_relics.get(item) !=
+                   (catalog[str(item)]["series"], catalog[str(item)]["points"])) for item in relic_items):
             return None
         choices = [(i, [base]) for i in range(len(options))]
         baseline = None
@@ -744,6 +806,7 @@ def reward(flow, decision, options, *, fallback=None, pools=None, preferred=()):
     if decision in ("mark", "role_mark"):
         if excluded_draws:
             state["excluded_characters"].update(excluded_draws)
+        state["review_upside"] = True
         state["relay_boss_quests"] = [e.quest for e in horizon if e.kind == "boss" and e.teams > 1]
     if decision == "relic":
         state.update(relic_items=relic_items, fallback=fallback)
@@ -753,5 +816,25 @@ def reward(flow, decision, options, *, fallback=None, pools=None, preferred=()):
             for item in candidates
         )
     state["coin_ceiling"] = max(0, policy.SHOP_CAP - state["gold"])
+    state["gold_kinds"] = {e.quest: e.kind for e in horizon if has_shop and e.kind != "boss"}
     state["coin_rate"] = policy.COIN_RATE
+    if opening and not state.get("l1_unavailable"):
+        from . import opening_future
+        try:
+            original_count = len(state["options"])
+            roles = opening_future.abilities_by_slot(flow, options)
+            expand = opening_future.expand(flow, options, state, roles)
+            rows = [dict(option=k, points=0.) for k,_ in expand["options"]]
+            _, fit = _review_opening(flow, options, (fallback, dict(decisions=rows, opening_future=dict(original_count=original_count,collect_strengths=True))))
+            bonus = {tuple(r["option"]): r["boss_bonus"] for r in fit["decisions"]}
+            plan = opening_future.snapshot(flow,options,expand,encounters,bonus)
+            if plan and not plan.get("skip"):
+                plan.update(original_count=original_count,boss_cap=OPENING_BOSS_CAP,
+                            matches=[(r['option'],r['boss_matches']) for r in fit['decisions']], roles=roles,
+                            by_slot=[str(flow.advisor.inputs.unit_id(n)) for n in options])
+                state = dict(expand, opening_plan=plan)
+            else:
+                state["opening_plan"] = plan
+        except Exception as exc:
+            state["opening_plan_error"] = type(exc).__name__
     return state

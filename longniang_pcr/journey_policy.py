@@ -11,12 +11,13 @@ from random import Random
 from . import abilities, recruit as rc, relic_combat, relics, score, strategy as st
 from .paths import PROJECT_ROOT
 from .plan import COIN_RATE, SHOP_CAP
+from .economy import GOLD_PER_SECOND, victory_gold
 
 
 MODEL_PATH = PROJECT_ROOT / "data/journey_forecast.json"
 AREA_TILES = (5, 6, 6, 7, 7)
 THRESHOLDS = (4, 9, 15)
-RELIC_STAR_VALUE = (st.SHOP_BASE["relic", 2] - st.SHOP_BASE["relic", 1]) / COIN_RATE
+RELIC_SET_POINT_VALUE = (st.SHOP_BASE["relic", 2] - st.SHOP_BASE["relic", 1]) / COIN_RATE
 RELIC_CLEAR_WINDOW = .025
 RELIC_TIE_CLEAR_WINDOW = .0025
 RELIC_TIE_POINTS_FRACTION = .001
@@ -30,7 +31,6 @@ SET_EFFECT_PRIORITY = {
     "守备": (1.5, 2.5, 2.),  # Damage reduction, HP-based fixed hits, HP-based damage field.
 }
 TIERS = {"normal": "road", "extreme": "hard", "boss": "boss"}
-GOLD_PER_SECOND = 15  # Adjacent HUD reads bracketing confirmed difficulty-5 wins.
 MARK_DRAWS = 3  # S-rank attribute mark. Verified from the following joined/HUD events.
 ROLE_MARK_DRAWS = 2  # Guild Office choices, verified against joined/HUD events.
 MARK_SAMPLES = 24
@@ -88,12 +88,42 @@ class Bag:
             width = tier - start
             old = min(width, max(0, before - start)) / width
             new = min(width, max(0, after - start)) / width
-            gain = RELIC_STAR_VALUE * weight * (new ** 2 - old ** 2)
+            gain = RELIC_SET_POINT_VALUE * weight * (new ** 2 - old ** 2)
             if before < tier <= after:
                 unlocked += gain
             else:
                 progress += gain
         return progress, unlocked
+
+
+@lru_cache(maxsize=16)
+def _future_series(draws):
+    # Scenario prior only. One of five series per slot, 1/2/3 stars as in shopplan.
+    from .shopplan import STAR_P
+    dist = [1.]
+    for _ in range(draws):
+        out = [0.] * (len(dist) + 3)
+        for i, p in enumerate(dist):
+            out[i] += .8 * p
+            for n, rate in STAR_P.items():
+                out[i + n] += .2 * rate * p
+        dist = out
+    return tuple(dist)
+
+
+def tier_outlook(bag, after, series, encounters, has_shop):
+    if series not in bag.exact or series not in SET_EFFECT_PRIORITY:
+        return 0.
+    old, new = dict(bag.points).get(series, 0), dict(after.points).get(series, 0)
+    if new <= old or new >= 15:
+        return 0.
+    # Proxy for remaining opportunities, bounded even on long routes.
+    draws = min(12, int(sum(e.visits for e in encounters if e.kind != "boss")) + 3 * bool(has_shop))
+    dist = _future_series(draws)
+    gain = sum(weight * sum(dist[tier-new:tier-old])
+               for tier, weight in zip(THRESHOLDS, SET_EFFECT_PRIORITY[series])
+               if tier >= 9 and new < tier)
+    return min(RELIC_SET_POINT_VALUE, RELIC_SET_POINT_VALUE * gain / 2)
 
 
 def relic_unlock_shortfall(unlock_value, battle_gain):
@@ -123,10 +153,33 @@ def rank_relic_offers(offers, fallback):
         for offer in offers:
             rows = by_option[offer["option"]]
             offer["route_clear"] = sum(rows[key]["win"] * count for key, count in common.items()) / visits
-        safest = max(offers, key=lambda offer: (offer["route_clear"], offer["points"]))
+        bosses = {key: count for key, count in common.items() if key[1] == "boss"}
+        boss_visits = sum(bosses.values())
+        if boss_visits:
+            for offer in offers:
+                rows = by_option[offer["option"]]
+                offer["boss_clear"] = sum(rows[key]["win"] * count for key, count in bosses.items()) / boss_visits
+            # 先保护整条路线的稳定性。首领上的小幅提升可能抵不过多场道中的损失。
+            route_leader = max(offers, key=lambda offer: (offer["route_clear"], offer["boss_clear"]))
+            route_rows = by_option[route_leader["option"]]
+            contenders = [
+                offer for offer in offers
+                if route_leader["route_clear"] - offer["route_clear"] <= RELIC_CLEAR_WINDOW
+                and all(route_rows[key]["win"] - by_option[offer["option"]][key]["win"] <= RELIC_CLEAR_WINDOW
+                        for key in common if key not in bosses)
+            ]
+            boss_leader = max(contenders, key=lambda offer: offer["boss_clear"])
+            boss_rows = by_option[boss_leader["option"]]
+            contenders = [
+                offer for offer in contenders
+                if boss_leader["boss_clear"] - offer["boss_clear"] <= RELIC_CLEAR_WINDOW
+                and all(boss_rows[key]["win"] - by_option[offer["option"]][key]["win"] <= RELIC_CLEAR_WINDOW
+                        for key in bosses)
+            ]
+        safest = max(contenders, key=lambda offer: (offer["route_clear"], offer["points"]))
         safe_battles = by_option[safest["option"]]
         contenders = [
-            offer for offer in offers
+            offer for offer in contenders
             if safest["route_clear"] - offer["route_clear"] <= RELIC_CLEAR_WINDOW
             and all(safe_battles[key]["win"] - by_option[offer["option"]][key]["win"] <= RELIC_CLEAR_WINDOW
                     for key in common)
@@ -141,6 +194,9 @@ def rank_relic_offers(offers, fallback):
                 times[rows[key]["kind"]] += weight * rows[key]["seconds"]
             offer["route_seconds"] = sum(times.values())
             offer["route_seconds_by_kind"] = dict(times)
+            # Final boss duration is diagnostic only. Keep its clear probability above.
+            offer["tie_seconds"] = sum(weight * rows[key]["seconds"] for key, weight in shared.items()
+                                       if key[:2] != (5, "boss"))
         leader = max(contenders, key=value_rank)
         leader_battles = by_option[leader["option"]]
         point_window = abs(leader["points"]) * RELIC_TIE_POINTS_FRACTION
@@ -153,8 +209,8 @@ def rank_relic_offers(offers, fallback):
             and all(abs(leader_battles[key]["win"] - by_option[offer["option"]][key]["win"])
                     <= RELIC_TIE_CLEAR_WINDOW for key in common)
         ]
-        fastest = min(offer["route_seconds"] for offer in contenders)
-        contenders = [offer for offer in contenders if offer["route_seconds"] - fastest <= RELIC_CLOSE_SECONDS]
+        fastest = min(offer["tie_seconds"] for offer in contenders)
+        contenders = [offer for offer in contenders if offer["tie_seconds"] - fastest <= RELIC_CLOSE_SECONDS]
     return max(contenders, key=value_rank)["option"]
 
 
@@ -329,7 +385,7 @@ class Value:
 
         def utility(pair):
             p, eta, _ = pair
-            gold = GOLD_PER_SECOND * (90-eta) if e.kind != "boss" else 0.
+            gold = victory_gold(e.kind, eta)
             ceiling = max(0, SHOP_CAP-self.bag.gold) if self.has_shop else 0
             return p*(direct_points + min(gold, ceiling)/COIN_RATE)*e.visits
 
@@ -362,7 +418,7 @@ class Value:
                             if utility(scored) > utility(best):
                                 best = scored
         p, eta, relay_eta = best
-        gold = p*GOLD_PER_SECOND*(90-eta)*e.visits if self.has_shop and e.kind != "boss" else 0.
+        gold = p * victory_gold(e.kind, eta) * e.visits if self.has_shop else 0.
         return dict(kind=e.kind, area=e.area, enemy=e.enemy, quest=e.quest, teams=e.teams, visits=e.visits,
                     win=p, seconds=eta, relay_seconds=relay_eta,
                     points=p*direct_points*e.visits, direct_points=direct_points, gold=gold)
@@ -525,13 +581,14 @@ def pick_relic(value, options, fallback, *, progress_possible=True):
         total, battles = value.evaluate(bag=after)
         unlocks = value.bag.next_unlock(after, series)
         progress, unlock_value = value.bag.set_gains(after, series)
-        if not progress_possible:
-            progress = 0.
+        outlook = tier_outlook(value.bag, after, series, getattr(value, "encounters", ()), getattr(value, "has_shop", False)) if progress_possible else 0.
+        progress = progress + outlook if progress_possible else 0.
         battle_gain = max(0., total - baseline)
         # Add only the part of the unlocked effect that the forecast did not cover.
         unlock_bonus = relic_unlock_shortfall(unlock_value, battle_gain)
         base_gain = battle_gain + direct
-        # A newly acquired relic cannot worsen the empty-pick route. Keep raw battles for diagnosis.
+        # An uncalibrated supplemental projection should not overturn a modeled pick
+        # by attributing a worse route to a relic with no predicted gain.
         route_battles = [
             dict(b, win=max(b["win"], prior["win"]),
                  seconds=min(b.get("relay_seconds", b["seconds"]), prior.get("relay_seconds", prior["seconds"])))
@@ -545,7 +602,7 @@ def pick_relic(value, options, fallback, *, progress_possible=True):
         offers.append(dict(option=index, id=item, series=series, stars=stars, unlocks=unlocks,
                            set_unlock_value=unlock_value, battles=battles,
                            route_battles=route_battles, points=points, utility_bonus=utility_bonus,
-                           battle_gain=battle_gain, base_gain=base_gain, set_progress=progress, set_unlock_bonus=unlock_bonus,
+                           battle_gain=battle_gain, base_gain=base_gain, set_progress=progress, tier_outlook=outlook, set_unlock_bonus=unlock_bonus,
                            gain=points))
     pick = rank_relic_offers(offers, fallback)
     return pick, dict(baseline=before, offers=offers)

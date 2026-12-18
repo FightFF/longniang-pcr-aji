@@ -624,7 +624,7 @@ def update(book: CH.CharBook, learned_dir: Path, say: Callable[[str], None], che
         say("  新角色的技能说明读了 " + str(len(res["traits_new"])) + " 个：" + "、".join(
             f"{n}（{TRAIT_CN(traits[n])}）" for n in res["traits_new"][:12]) + ("……" if len(res["traits_new"]) > 12 else "") + "。")
     if res["traits_failed"]:
-        say(f"  ! 有 {len(res['traits_failed'])} 个新角色的技能说明没读到（{'、'.join(res['traits_failed'][:8])}）：先按没有资料算，下次更新再试。")
+        say(f"  ! 有 {len(res['traits_failed'])} 个新角色的技能说明没读到（{'、'.join(res['traits_failed'][:8])}）：本次未补充这些角色的技能标签，下次更新可重试。")
     index = {"about": "从资料站 pcr.satroki.tech 读来的国服角色名单：全名、编号、属性、头像地址、有没有六星 / 专武（up）；"
                       "bumps 是每次更新时发现“谁新出了专武 / 六星”给她加的强度档数（更新角色功能写的，可以删，会重新读）。",
              "source": "builtin" if res.get("used_builtin") else "satroki", "updated": time.strftime("%Y-%m-%d %H:%M"),
@@ -710,10 +710,10 @@ def apply_icons(book: CH.CharBook, learned_dir: Path, say: Callable[[str], None]
         book.save()
         if len(pairs) < MIN_PAIRS:
             say(f"  资料站的头像已经下好了，但还不能用：要先知道它和游戏里的头像差多少，这得有 {MIN_PAIRS} 个以上“在游戏里见过、名字又确定”的角色来对"
-                f"（现在 {len(pairs)} 个）。先跑一次菜单 16「读角色」，再回来点这一项。")
+                f"（现在 {len(pairs)} 个）。可在「其他 → 扫描角色」补充账号头像。")
         else:
             say(f"  ! 资料站的头像和游戏里的头像没对上（{len(pairs)} 个角色，相似度中位数 {score:.2f}，要到 {GOOD}）。"
-                "这次没有把资料站的头像记进库——名单照常更新了。把这次的记录文件夹告诉我。")
+                "本次未写入新的资料站头像，仍可使用已有头像。")
         return out
     index["params"] = params
     save_index(index_path, index)
@@ -727,11 +727,11 @@ def apply_icons(book: CH.CharBook, learned_dir: Path, say: Callable[[str], None]
     say(f"  资料站的头像和游戏里的对上了（用 {len(pairs)} 个角色对的，相似度 {score:.2f}；缩放 {params['s']}，偏移 {params['dx']:+.0f}, {params['dy']:+.0f}）。"
         f"已经把 {out['added']} 个角色的头像（每个最多三种）记进头像库。")
     if st["total"]:
-        say(f"  「读角色」看到的 {st['total']} 张头像：{st['named']} 张定下了全名"
+        say(f"  「扫描角色」看到的 {st['total']} 张头像：{st['named']} 张定下了全名"
             + (f"，{st['split']} 张知道本名、但对不上是哪个版本" if st["split"] else "")
             + (f"，{st['unread']} 张名字没读出来、头像也没对上" if st["unread"] else "") + "。")
     if st["fixed"]:
         say("  其中横条上的字读错、按头像改过来的：" + "、".join(f"{a}→{b}" for a, b in st["fixed"][:20]) + "。")
     if st["split"] or st["unread"]:
-        say("  没定下来的那些，在黎明界里先不按名字用（只看职能和属性）。把这次的记录文件夹告诉我。")
+        say("  本次已复核已有头像。版本仍不确定的记录无法对应到具体角色练度，补充扫描或名单后可重新解析。")
     return out

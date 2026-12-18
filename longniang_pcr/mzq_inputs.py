@@ -162,6 +162,12 @@ def _db_indexes(db):
 
 
 def _load_cn(path, sha256):
+    if path == PROJECT_ROOT/"reference-data"/"lab-mark-cn.db.gz" and sha256 == "0fad121b036faad1b4bc54e04c6d18f39fd5822ea3b34e9ee6b7ce9fcd4ecf95":
+        import marshal
+        data = (path.parent/"cn-opening-index.dat").read_bytes()
+        if hashlib.sha256(data).hexdigest() != "72a523996562531d6b93184f1256295874c7f6b304013e9439b6579b0ac160b1":
+            raise MZQInputError("cn_db","CN reference index mismatch")
+        return marshal.loads(data)
     try:
         if path.suffix == ".gz":
             with gzip.open(path, "rb") as stream:
@@ -339,6 +345,11 @@ class MZQInputs:
         elif (not isinstance(alpha, (list, tuple)) or any(type(node) is not int for node in alpha)
               or len(set(alpha)) != len(alpha) or not set(alpha) <= self.cn["alpha_nodes"]):
             raise MZQInputError("account.alpha_tree", "含重复或未知的国服阿尔法节点")
+        from .alpha import next_nodes
+        try:
+            next_nodes(list(alpha))
+        except ValueError as exc:
+            raise MZQInputError("account.alpha_tree", str(exc)) from exc
         roles = growth.get("mastery_slots", mods.get("mastery_slots")) or {}
         mastery = {}
         for (role, slot), key in self.cn["mastery"].items():
@@ -445,7 +456,9 @@ class MZQInputs:
         if loan:
             if uid not in self.cn["npc"] or "loan" not in profile:
                 raise MZQInputError("players.npc", f"{profile['name']} 没有国服黎明界 NPC 模板")
-            level, rank, star = 320, 34, 3
+            # CN 2026-12-11 labyrinth_npc_unit_enhance_data, template 1002.
+            six_star = frozenset({105601, 108801, 100101, 103301, 106501, 101001, 103801, 104201, 105101, 102801, 106001, 100501, 103701, 101401, 104601, 107801, 102301, 105501, 108701, 103201, 106401, 100901, 101801, 105001, 102701, 105901, 100401, 103601, 101301, 104501, 102201, 104701, 105401, 103101, 106301, 122301, 100801, 104001, 101701, 104901, 102601, 105801, 100301, 101201, 104401, 107601, 102101, 105301, 103001, 100701, 107101, 101601, 104801, 102501, 105701, 108901, 100201, 103401, 106601, 101101, 104301, 107501, 102001, 105201, 102901, 106101, 100601, 101501})
+            level, rank, star = 320, 34, 6 if uid in six_star else 3
             equipment = profile["loan"]["equipment"]
             unique = [level or -1 for level in profile["loan"]["unique_levels"]]
             bond, equipped = {uid: 0}, []

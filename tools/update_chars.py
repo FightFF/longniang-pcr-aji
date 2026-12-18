@@ -29,7 +29,7 @@ def main() -> int:
     log.say("  更新角色：从资料站（pcr.satroki.tech，头像备用 redive.estertion.win）读国服的角色名单、属性和头像，加进头像库。不开游戏、不连模拟器。")
     if book.reset_note:
         log.say("  " + book.reset_note)
-    log.say(f"  头像库里现在认识 {len(book.names())} 个角色，「读角色」看到过 {len(book.sightings)} 张头像。")
+    log.say(f"  头像库里现在认识 {len(book.names())} 个角色，「扫描角色」看到过 {len(book.sightings)} 张头像。")
     code = 0
     stop = StopFlag()
     watcher = HotkeyWatcher(stop, str(config.load().get("stop_key", "F12"))).start()      # 下头像要几分钟：F12 / 界面上的「停止」随时能停
@@ -51,10 +51,10 @@ def main() -> int:
                     + (f"（{res['icons_failed']} 张没下下来，下次再点会补）" if res["icons_failed"] else "")
                     + f"；头像库里现在认识 {len(book.names())} 个角色。")
             if not book.sightings:
-                log.say("  还没读过角色：把游戏停在「角色」页，点一次菜单 16「读角色」，读完会自动拿这些头像来对。")
+                log.say("  还没有账号扫描记录。打开游戏「角色一览」，在「其他 → 扫描角色」采集账号名单。")
             if res.get("gone_names"):
                 log.say(f"  上次名单里有、这次没有的名字（多半是旧资料站的写法不一样）：{'、'.join(res['gone_names'][:10])}")
-            log.say(f"  新角色什么时候出，看国服官号：{wiki.OFFICIAL}（界面右上角「国服官号」）。出了以后再点一次这一项。")
+            log.say("  名单更新可补充角色识别信息。新角色能否参与模型配队，还取决于本地模型数据。")
     except Stopped as e:
         log.say(f"\n  已停止：{e}。已经下好的头像都留着，下次再点会接着下。")
     except KeyboardInterrupt:

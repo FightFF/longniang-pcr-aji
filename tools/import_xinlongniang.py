@@ -17,7 +17,7 @@ if __package__ in (None, ""):
 from longniang_pcr import alpha as alpha_input
 from longniang_pcr.chars import base_of, load_table
 from longniang_pcr.knight import ELEMENTS
-from longniang_pcr.mzq_inputs import ROLES
+from longniang_pcr.mzq_inputs import MZQInputs, ROLES
 from longniang_pcr.paths import PORTRAIT_FORMAT_VERSION, PROJECT_ROOT
 
 
@@ -151,7 +151,11 @@ def _merge_portraits(account, portraits, table, official_roles, now):
                 # 高星版本可区分部分低星头像相近的角色，例如环奈的两个版本。
                 row.update(base=base, name=name, via=SOURCE, bases={base: 1}, texts={base: 1},
                            role=role, attr=table.get("attrs", {}).get(name), fp=variants[max(variants)])
+            row.pop("ex_slots", None)  # 旧账号的 EX 装备不能作为本次实测值
             row["training"] = _training(unit, name, table, row.get("training") or {})
+    # sightings 决定自有名单。保留基础头像库，不把旧账号独有的角色算作本次持有。
+    imported_names = {ids[uid] for uid in seen if uid in ids}
+    sightings[:] = [row for row in sightings if row.get("name") in imported_names]
     scan = dict(portraits.get("scan") or {})
     scan.update(done=True, count=len(sightings), source=SOURCE, scanned_at=now)
     portraits.update(version=PORTRAIT_FORMAT_VERSION, scan=scan)
@@ -200,6 +204,45 @@ def _growth(account, now, knight_data):
     if talent == {str(node): cap for node, cap in enumerate(caps, 1)}:
         growth["element_skill_progress"] = {"page": len(tree), "page_complete": True}
     return growth
+
+
+def _validate_inputs(account, portraits, growth, unknown):
+    """Use the battle input converters before creating either backup or output."""
+    if not account["units"]:
+        raise ValueError("角色列表为空。")
+    if unknown:
+        raise ValueError("存在无法识别的角色编号：" + "、".join(map(str, unknown)))
+    for field in ("talent_nodes", "master_nodes"):
+        if field not in account:
+            raise ValueError(f"缺少 {field}，无法确认节点进度。")
+    snapshot = alpha_input.resolve(growth)
+    if snapshot["status"] != "complete":
+        raise ValueError("阿尔法强化未确认，请在强化设置中核对。")
+    inputs = MZQInputs.load(PROJECT_ROOT / "data")
+    converted = inputs._account(growth, {"alpha_snapshot": snapshot})
+    master = growth["master_skill_node_levels"]
+    if (any(int(key) not in inputs.cn["master_nodes"] for key in master)
+            or {int(k): v for k, v in master.items() if v} != converted["MasterSkillNodeLevels"]):
+        raise ValueError("大师节点与模型可读取的进度不一致。")
+    ids = []
+    for unit in account["units"]:
+        uid = unit["unitId"]
+        if not inputs.knows(uid):
+            raise ValueError(f"国服模型无法识别角色 {uid}。")
+        if uid not in inputs.cn["npc"]:  # 不参加黎明界的角色只保留头像和练度
+            continue
+        for field in ("uniqueEqLv", "uniqueEq2Lv"):
+            if field not in unit:
+                raise ValueError(f"角色 {uid} 缺少专武字段 {field}。")
+        ids.append(uid)
+    if not ids:
+        raise ValueError("导入资料中没有可用于黎明界的角色。")
+    sources = {}
+    inputs.player_panels(ids, {}, portraits, sources, maximum=len(ids))
+    for uid in ids:
+        source = sources.get(uid)
+        if not source or source.get("ownership") != "owned" or source.get("reference_fields") != []:
+            raise ValueError(f"角色 {uid} 的自有练度无法读取。")
 
 
 def _stage(stack, target, content):
@@ -267,10 +310,11 @@ def import_account(source=None, *, data_dir=PROJECT_ROOT / "data"):
     growth = _growth(account, now, _object(knight_path.read_bytes(), knight_path.name))
     previous = _object(original_growth, "现有强化档案") if original_growth else {}
     locked = alpha_input.resolve(previous)["locked"]
-    if locked or "alpha_nodes" not in account:
+    if locked:
         for key in ("alpha", "alpha_activated_node_ids", "alpha_tree_full"):
             if key in previous:
                 growth[key] = previous[key]
+    _validate_inputs(account, portraits, growth, unknown)
     backups = _write_outputs(((portraits_path, portraits, original_portraits),
                              (growth_path, growth, original_growth)))
     return {
@@ -289,8 +333,9 @@ def main(argv=None):
     try:
         report = import_account(args.source)
     except (ValueError, OSError) as exc:
-        parser.exit(1, f"导入失败：{exc}\n")
+        parser.exit(1, f"导入失败：{exc}\n请在本工具运行「扫描角色」并核对账号强化，通常需要十几分钟。\n")
     print(f"已读取 {report['source']}")
+    print("账号练度已通过模型输入校验。")
     unknown = report["unknown_unit_ids"]
     print(f"导入角色 {report['imported_count']} 名，未识别 {len(unknown)} 名。")
     if unknown:

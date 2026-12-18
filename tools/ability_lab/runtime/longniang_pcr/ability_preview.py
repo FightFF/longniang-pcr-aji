@@ -32,9 +32,14 @@ def rotation(actor, unit, timing, horizon=60):
             return None
         motion = (timing.get("skills", {}).get(str(skill["id"])) if skill
                   else timing.get("normal"))
-        if not motion or not motion[1]:
+        if not motion:
             return None
         cast, duration, offsets = motion
+        # Like Battle, a zero-length skill still occupies time through its final effect.
+        if skill and duration == 0 and offsets:
+            duration = max((hit[0] for hits in offsets.values() for hit in hits), default=0)
+        if not duration or duration < 0:
+            return None
         start = elapsed + cast
         elapsed = start + duration
         if not skill:

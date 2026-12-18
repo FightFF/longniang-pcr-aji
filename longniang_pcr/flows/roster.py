@@ -10,7 +10,7 @@
 
 真机上学到的（2026-11-17）：
   - 横条上**只有本名，不带版本**：凯露（夏日）、凯露（新年）的横条上都只写“凯露”。所以这里读到的是“本名 + 头像”，
-    是哪个版本要等资料站的头像（菜单 17）来分——chars.resolve_sightings。
+    版本由 chars.resolve_sightings 结合头像、属性、职能和已确认的版本统一判断。
   - 横条的宽度跟着名字长短变（“未奏希＆美美＆镜华”的横条比“斑比”的宽一倍），所以先量横条的左右两头再去读里面的字。
   - 名字读不出来、或者读出来的字名单里没有（“碧”读成了“珀”）：不停，头像照记，等头像去认。连续 6 个都这样才停。
   - 是不是换了人、是不是转完一圈回到了第一个：看头像，不看名字（不同版本的名字是一样的）。
@@ -32,6 +32,7 @@ from ..runner import Halt
 from ..vision import account_growth as growth
 from ..vision import cards as CD
 from ..vision.pages import NORM_H, NORM_W, PageBook, to_norm
+from . import roster_seek
 
 TITLE_BOX = (76, 14, 180, 48)            # 左上角的页面标题（“角色一览” / “角色强化”）
 BANNER_Y = (100, 128)                    # 名字横条里面的上下范围（真机上量的：横条 y 96～131）
@@ -241,7 +242,8 @@ class RosterScan:
                     roles[key] = slots
         path = self.chars.path.with_name("account_growth.json")
         path.parent.mkdir(parents=True,exist_ok=True)
-        previous = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        from .. import alpha
+        previous = alpha.read(path)
         # 普通角色扫描没有打开阿尔法页，不能据此推断全满。
         for key in ("alpha", "alpha_activated_node_ids", "alpha_tree_full"):
             if key in previous:
@@ -251,15 +253,16 @@ class RosterScan:
                     "node_counts":[key for key in ("element_nodes","master_nodes") if key in data]}
         data["scan_coverage"] = coverage
         data["levels"] = {**previous.get("levels",{}), **data["levels"]}
-        data["mastery_slots"] = dict(previous.get("mastery_slots",{}))
+        data["mastery_slots"] = {key: dict(value) for key, value in previous.get("mastery_slots",{}).items()}
         for key, slots in roles.items():
             data["mastery_slots"].setdefault(key,{}).update(slots)
         for key in ("element_nodes","master_nodes"):
             if key not in data and key in previous:
                 data[key] = previous[key]
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding="utf-8")
-        tmp.replace(path)
+        try:
+            alpha.save_growth(path, previous, data)
+        except ValueError as exc:
+            raise Halt(str(exc)) from exc
         self.log.event("account_growth", **data)
         self.log.say(f"  账号练度已保存到 {path.name}。这次读到 {coverage['elements']}/5 个属性、"
                      f"{coverage['mastery_cards']}/32 张职能卡、{len(coverage['node_counts'])}/2 个技能节点数。")
@@ -378,7 +381,7 @@ class RosterScan:
             return "" if g_name == base and n <= 1 else f"→ {g_name}"
         if n <= 1:
             return "（名单里只有 1 个版本，可已经看到不止一张头像：名单不全，等更新名单）"
-        return f"（名单里有 {n} 个版本，等资料站的头像来分）"
+        return f"（同名共 {n} 个版本，暂未确定，扫描结束后会统一复核）"
 
     def _is_member(self, frame: np.ndarray, fp: np.ndarray) -> bool:
         icon = CD.locate_card(self.book, frame, *ICON)
@@ -447,7 +450,20 @@ class RosterScan:
         self.log.event("character_growth", n=self.count, star=star, training=training)
 
     # ---- 主流程 ----
-    def run(self) -> dict[str, Any]:
+    def _avatar(self, frame):
+        if banner_visible(frame) or equipment_tab(frame):
+            icon = CD.locate_card(self.book, frame, *ICON)
+            if icon:
+                return icon["fp"]
+        return None
+
+    def _seek(self, index, position):
+        target = self.chars.sightings[index]
+        self.log.say(f"  正在查找第 {position+1} 个角色，{target.get('name') or '按头像确认'}。")
+        roster_seek.seek(self, position, target["fp"], self._avatar)
+        return target["fp"]
+
+    def run(self, mode="full") -> dict[str, Any]:
         t0 = time.time()
         if not ocr.available():
             raise Halt("这台电脑上的文字识别（OCR）没装好，读不了名字：" + ocr.why_missing())
@@ -456,13 +472,33 @@ class RosterScan:
         done = False                                  # 转了一圈回到第一个角色（或者名单到头了）= 读完了
         # 以前完整读过一遍的（老的库没有这个记号、但读到的不少，也算）：这一次中途停下也不作废——读到的头像是攒着的，只会多不会少。
         # 从来没读完过的：先记成“没读完”，中途停下的话，这份名单不拿来判断“有没有这个角色”
-        if not (self.chars.scan.get("done") or (not self.chars.scan and len(self.chars.roster) >= 30)):
+        repair = mode == "repair"
+        if mode == "full" and not (self.chars.scan.get("done") or (not self.chars.scan and len(self.chars.roster) >= 30)):
             self.chars.scan = {"done": False, "count": 0}
         first: np.ndarray | None = None               # 第一个角色的头像：转一圈回到它就算读完
         prev: np.ndarray | None = None
         last_read: tuple[str, np.ndarray] | None = None
         early_star: tuple[np.ndarray, int] | None = None
         next_frame = None
+        order = []
+        targets = []
+        expected = None
+        if mode == "resume":
+            order = roster_seek.checkpoint(self.chars)
+            first = self.chars.sightings[order[0]]["fp"]
+            anchor = self._seek(order[-1], len(order)-1)
+            next_frame = self._next_character(anchor)
+            if next_frame is None:
+                raise Halt("断点后未能切换到下一人，保留断点，请重试")
+            entered = True
+            self.log.say(f"  上次已采集 {len(order)} 人，从下一人继续。")
+        elif repair:
+            targets = roster_seek.pending(self.chars)
+            if not targets:
+                raise Halt("没有待补采的角色或专武。")
+            positions = {i: n for n, i in enumerate(self.chars.scan.get("order", []))}
+            expected = self._seek(targets[0], positions.get(targets[0], targets[0]))
+            entered = True
         bad = noname = unread_run = 0
         while True:
             if next_frame is None:
@@ -496,8 +532,13 @@ class RosterScan:
                 if bad <= 6:                          # 页面还在切换
                     self._wait(0.5)
                     continue
-                where = "读到一半回到了角色列表" if ("览" in title and entered) else f"名字的横条找不到了（左上角读到的是“{title}”）：不是「角色强化」页，或者有东西挡着"
-                self._halt(img, f"{where}，停下。请把游戏停在「角色」列表或者某个角色的强化页再来")
+                if "览" in title and entered:
+                    where = "扫描中途回到了角色列表"
+                elif "角色强化" in title:
+                    where = "已读到「角色强化」标题，但未找到名字横条，也未能同时确认装备页签和角色头像"
+                else:
+                    where = f"未能确认角色强化页，左上角读到“{title or '空白'}”"
+                self._halt(img, f"{where}。请等待画面稳定、关闭遮挡窗口，再从角色一览或角色强化页扫描")
             entered = True
             base = ""
             if icon and icon["fp"] is not None:
@@ -507,6 +548,8 @@ class RosterScan:
                     base = CH.base_of(known.get("name")) or self.chars.base_of_sighting(known)
                 if not base:
                     base = CH.base_of(self.chars.reference_portrait_name(icon["fp"], icon["attr"]))
+            if repair and not self.chars.sightings[targets[0]].get("name"):
+                base = ""
             if base:
                 self.text, self.raw = "", []
                 read = "头像"
@@ -539,16 +582,33 @@ class RosterScan:
                 self._wait(.20)
                 continue
             bad = noname = 0
+            if repair and CD.same_card(expected, fp) < CH.SAME_SIGHT:
+                self._halt(img, "头像与待补采目标不一致，取消写入")
             if prev is None or CD.same_card(prev, fp) < .9:
                 if first is not None and CD.same_card(first, fp) >= 0.9:
                     self.log.say("  又回到了第一个角色：全部读完。")
                     done = True
                     break
-                self.count += 1
+                if repair:
+                    matches = [i for i, g in enumerate(self.chars.sightings)
+                               if CD.same_card(g["fp"], fp) >= CH.SAME_SIGHT]
+                    if matches != targets[:1]:
+                        raise Halt("存在相似头像，无法唯一确认补采对象")
+                elif order and any(CD.same_card(fp, self.chars.sightings[i]["fp"]) >= CH.SAME_SIGHT
+                                   for i in order):
+                    raise Halt("本轮提前遇到已采集角色，排序可能发生变化。请恢复原排序后继续扫描。")
                 how = self.chars.add_sighting(base, fp, icon["role"], icon["attr"], text=self.text)
-                g = next((x for x in self.chars.sightings if CD.same_card(x["fp"], fp) >= CH.SAME_SIGHT), {})
+                index = next(i for i,x in enumerate(self.chars.sightings) if CD.same_card(x["fp"], fp) >= CH.SAME_SIGHT)
+                g = self.chars.sightings[index]
+                self.count += 1
                 star = early_star[1] if early_star and CD.same_card(early_star[0], fp) >= .9 else None
-                self._read_training(g, img, norm, fp, star, current_tab)
+                pending = dict(g, training=dict(g.get("training") or {}))
+                self._read_training(pending, img, norm, fp, star, current_tab)
+                g["training"] = pending["training"]
+                if not repair:
+                    if first is None:
+                        first = fp
+                    roster_seek.record(self.chars, order, index)
                 self.seen.append(base)
                 self.new += how == "new"
                 what = f"{CD.ROLE_CN[icon['role']]}/{CD.ATTR_CN[icon['attr']]}"
@@ -574,10 +634,25 @@ class RosterScan:
                         self.log.shot(img, f"roster_unread_{self.count}", png=True)
                     if unread_run >= UNREAD_RUN:
                         self._halt(img, f"连续 {UNREAD_RUN} 个角色的名字都没读出来（最后一次读到的是 {self.raw}），不像是个别字的问题，停下")
-                if first is None:
-                    first = fp
-                if self.count % 10 == 0:
-                    self.chars.save()
+                if repair or self.count == 1 or self.count % 10 == 0:
+                    if not self.chars.save():
+                        raise Halt(f"保存角色进度失败：{self.chars.error}")
+                if repair:
+                    targets.pop(0)
+                    if not targets:
+                        done = True
+                        break
+                    if self.count >= self.max_chars:
+                        break
+                    if not self._is_member(to_norm(self._shot()), fp):
+                        raise Halt("补采后角色页已变化，已停止")
+                    self._tap((23,30,40,26), "返回角色一览")
+                    if not self._until(lambda img, frame: roster_seek.thumb(frame) is not None
+                                       and "览" in self._title(img), timeout=3):
+                        raise Halt("未返回角色一览，已保存已补采的角色")
+                    expected = self._seek(targets[0], positions.get(targets[0], targets[0]))
+                    last_read = early_star = None
+                    continue
                 if self.count >= self.max_chars:
                     self.log.say(f"  已经读了 {self.count} 个，到上限了，结束。")
                     break
@@ -586,12 +661,11 @@ class RosterScan:
             early_star = None
             next_frame = self._next_character(fp)
             if next_frame is None:
-                self.log.say("  点 ▶ 后仍是同一角色，重试一次后结束。")
-                done = True
+                self.log.say("  连续点击后未能换人，已保留断点。")
                 break
         # 读完一圈了才算数：编队时要靠这份名单分“玩家自己有的角色”和“黎明界借的角色”，只读了一半的话没读到的会被当成没有
-        if done:
-            self.chars.scan = {"done": True, "count": self.count}
+        if done and not repair:
+            self.chars.scan = {"done": True, "count": len(order), "order": order}
         st = self.chars.resolve_sightings()
         self.chars.save()
         res = {"ok": True, "done": bool(done), "count": self.count, "read": sum(1 for b in self.seen if b), "new": self.new, "unread": len(self.unread),

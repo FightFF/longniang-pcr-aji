@@ -114,6 +114,19 @@ def load_walk_chars(state_dir: Path) -> CH.CharBook:
     return chars
 
 
+def report_roster(log, chars):
+    log.say(f"  头像库可识别 {len(chars.names())} 个角色版本。账号记录有 {len(chars.sightings)} 张头像，已确认 {len(chars.roster)} 个版本。")
+    if chars.error:
+        log.say(f"  角色记录读取失败。{chars.error}")
+    if not chars.sightings or not chars.scan.get("done", len(chars.roster) >= 30):
+        log.say("  缺少完整账号名单，部分角色的持有状态无法核实。请在「其他 → 扫描角色」完成一轮扫描。")
+    elif chars.scan.get("count", len(chars.sightings)) != len(chars.sightings):
+        log.say("  上次完整扫描人数与头像记录数不一致，模拟时可能无法确认借用角色。请重新扫描角色。")
+    if chars.loose or chars.unread_n:
+        log.say(f"  账号记录中有 {sum(not g.get('name') for g in chars.sightings)} 张头像未确定版本，"
+                "对应练度可能无法使用。可在「其他 → 更新角色资料」更新后重新解析角色版本。")
+
+
 def main() -> int:
     console.setup()
     ap = argparse.ArgumentParser()
@@ -126,8 +139,8 @@ def main() -> int:
     ap.add_argument("--boss-avoid", default="", help="第一档：遇到就重开的首领")
     ap.add_argument("--no-shop-reroll", action="store_true", help="第一档：第二层（区域 2）绕不开商店时不重开（默认会重开）")
     ap.add_argument("--shop-reroll", action="store_true",
-                    help="第二层（区域 2）要有一条不过商店、又经过极难的路才往下走，没有就撤退重开——哪一档都能带（第一档本来就带；第四档不走极难、只看商店；界面「更多选项」里的勾）")
-    ap.add_argument("--marks-reroll", action="store_true", help="第一层（区域 1）踩不到两个印记格（给角色的格子）就撤退重开（界面「更多选项」里的勾）")
+                    help="第二层（区域 2）要有一条不过商店、又经过极难的路才往下走，没有就撤退重开——哪一档都能带（第一档本来就带；第四档不走极难、只看商店）")
+    ap.add_argument("--marks-reroll", action="store_true", help="第一层（区域 1）踩不到两个印记格（给角色的格子）就撤退重开")
     ap.add_argument("--ex4-reroll", action="store_true", help="第四层（区域 4）的两个极难没法都走到就撤退重开（不带 = 只打走得到的，不为这个重开）")
     ap.add_argument("--boss3-single", action="store_true", help="第三层（区域 3）首领只用一队打，打不过就撤退（不带 = 打输了下一次多编一队）")
     ap.add_argument("--start-at", default="", help="定时：等到这个钟点（HH:MM，按电脑的时间）再开始；不写 = 现在就开始")
@@ -189,7 +202,7 @@ def main() -> int:
         reroll["no_shop_always"] = True
         reroll["no_shop_areas"] = reroll["no_shop_areas"] or [2]
     shop_any = bool(reroll["no_shop_always"] and reroll["no_shop_areas"] and not tier.reroll)
-    if args.marks_reroll:                            # 2026-11-27 用户要的：第一层没双角色格就重开
+    if args.marks_reroll:                            # 2026-11-27 用户要的：区域 1 凑齐双印记
         reroll["marks_first"] = 2
     if args.ex4_reroll:                              # 2026-11-27 用户定的：四层没双 ex 重开放进选项，不再是默认的
         reroll["double_ex4"] = True
@@ -275,7 +288,7 @@ def main() -> int:
                    if reroll["no_shop_areas"] else "；路过商店不重开")
                 + f"；最多重开 {max_restarts} 次（改这些：config/settings.json 的 walk.reroll）。")
     if reroll["marks_first"]:
-        log.say(f"  勾了「第一层没双角色格就重开」：区域 1 要踩到 {reroll['marks_first']} 个印记格（给角色的格子），踩不到就撤退重开（不用门票）；最多重开 {max_restarts} 次。")
+        log.say(f"  勾了「区域 1 凑齐双印记」：区域 1 要踩到 {reroll['marks_first']} 个印记格（给角色的格子），踩不到就撤退重开（不用门票）；最多重开 {max_restarts} 次。")
     if shop_any:
         zones = "、".join(str(x) for x in reroll["no_shop_areas"])
         if tier.extreme == "avoid":
@@ -285,14 +298,14 @@ def main() -> int:
             log.say(f"  勾了「{SHOP_OPT}」：区域 {zones} 要有一条不过商店、又经过极难的路才往下走；"
                     f"没有这样的路（绕不开商店，或者不过商店就走不到极难）就撤退重开（不用门票）；最多重开 {max_restarts} 次。")
     if reroll["boss3_single"]:
-        log.say(f"  勾了「第三层首领一队过不了就重开」：区域 3 首领只用一队打，重打也不加队，打不过就撤退重开（不用门票）；最多重开 {max_restarts} 次。")
+        log.say(f"  勾了「区域 3 首领限一队」：区域 3 首领只用一队打，重打也不加队，打不过就撤退重开（不用门票）；最多重开 {max_restarts} 次。")
     else:
-        log.say("  区域 3 首领打输了下一次多编一队（要只用一队、打不过就重开：勾「更多选项」里的「第三层首领一队过不了就重开」）。")
+        log.say("  区域 3 首领打输了下一次多编一队（要只用一队、打不过就重开：勾选「区域 3 首领限一队」）。")
     if tier.extreme != "avoid":
         if reroll["double_ex4"]:
-            log.say(f"  勾了「第四层没双极难就重开」：区域 4 的两个极难没法都走到就撤退重开（不用门票）；最多重开 {max_restarts} 次。")
+            log.say(f"  勾了「区域 4 走双极难」：区域 4 的两个极难没法都走到就撤退重开（不用门票）；最多重开 {max_restarts} 次。")
         elif tier.extreme == "all":
-            log.say("  区域 4 的两个极难没法都走到时不重开，打走得到的（要重开：勾「更多选项」里的「第四层没双极难就重开」）。")
+            log.say("  区域 4 的两个极难没法都走到时不重开，打走得到的（要重开：勾选「区域 4 走双极难」）。")
     # 定时（阶段 5）：等到几点再开始；过了几点不再开新的一局
     start_at, stop_at = str(args.start_at or wk.get("start_at") or "").strip(), str(args.stop_at or wk.get("stop_at") or "").strip()
     if start_at:
@@ -340,7 +353,7 @@ def main() -> int:
         if isinstance(log_settings, dict) and log_settings.get("keep_shots") in (0, "0"):
             runs_n, runs_bytes = RL.usage(root=runs_dir)
             if runs_bytes > 5e9:
-                log.say(f"  记录：测试分支有 {runs_n} 次运行的记录，一共 {runs_bytes / 1e9:.1f} GB。嫌占地方可以把旧的文件夹删掉，"
+                log.say(f"  记录：已有 {runs_n} 次运行的记录，一共 {runs_bytes / 1e9:.1f} GB。嫌占地方可以把旧的文件夹删掉，"
                         f"或者在 config/settings.json 里写 \"logs\": {{\"keep_shots\": 20}}，以后每次开工只留最近 20 次的截图。")
     except OSError:
         pass
@@ -367,7 +380,7 @@ def main() -> int:
     log.say(f"  已连接 {d['serial']}（{d['size'][0]}×{d['size'][1]}），截图：{d['screenshot']}，触摸：{d['touch']}")
     log.event("device", **d)
     if not dev.can_touch:
-        log.say("  × MuMu 的触摸接口没连上，这一项做不了。先跑一次“连接测试”。")
+        log.say("  × MuMu 触摸接口连接失败。请确认模拟器已启动、设备选择正确，再重试。")
         dev.close()
         log.close()
         return 1
@@ -467,8 +480,7 @@ def main() -> int:
                          "每次点「确认」前核对金额，对不上就取消。" if shop_cfg.get("buy", True) else "设置里关了购买，路过只关掉。"))
     chars = load_walk_chars(state_dir)
     if team_mode == "role":
-        log.say(f"  角色头像库：已经认识 {len(chars.names())} 个角色"
-                + ("（还是空的：这一局会边走边从「角色加入」上读名字；想一次认全，先跑菜单 16「读角色」，再点菜单 17「更新角色」）。" if not chars.names() else "。"))
+        report_roster(log, chars)
         if chars.reset_note:
             log.say("  " + chars.reset_note)
     growth = (chars.seed_path or chars.path).with_name("account_growth.json")
@@ -480,20 +492,24 @@ def main() -> int:
         log.event("combined_unavailable", reason=str(exc))
         log.say(f"  L1/L2 加载失败：{exc}")
     advisor = AD.load(paths.PROJECT_ROOT / "data", portraits=chars, account_growth=growth, prewarm=False)
-    if combined is not None and advisor is not None:
+    if advisor is None:
+        log.say("  战斗数据加载失败，无法进行模型配队和 MZQ 复核。请检查客户端数据文件是否完整。")
+    elif combined is not None:
         log.say("  实战编队必须由 L1/L2 提名。"
-                + ("同条件试打后由 MZQ 裁决。" if estimate else "仅使用离线模型。"))
+                + ("已启用 MZQ，符合复核条件时进行试打。" if estimate else "仅使用离线模型。"))
+        if not growth.is_file():
+            log.say("  未找到账号强化记录，L1 将尝试使用参考强化，MZQ 复核可能跳过。请在「其他 → 单独采集强化」补齐。")
     dmg = DM.DamageBook(state_dir / "damage.json") if team_mode == "role" else None
     report_on = (bool(wk.get("damage_report", False)) or args.report) and dmg is not None and not args.no_report
     if dmg is not None:
         log.say("  真机伤害：" + ("读取各队伤害报告，按实际成员和有效证据学习当前场景的输出标签。"
                               + ("" if ocr.available() else "（没有读字的组件：数字读不了，按每个人那根条的长度算占比。）")
-                              if report_on else "这一次不看伤害报告（没勾）。")
+                              if report_on else "本次未启用伤害报告读取。")
                 + f"到现在记过 {len(dmg.fights)} 场、{len([1 for c in dmg.chars.values() if c.get('n')])} 个角色。")
     wins = WN.WinBook(state_dir / "wins.json") if team_mode == "role" and bool(wk.get("remember_wins", True)) else None
     if wins is not None:
         en, fn, wn = wins.summary()
-        log.say(f"  测试分支战绩：已记过 {en} 个敌人、{fn} 场（赢 {wn} 场）。")
+        log.say(f"  本地战绩：已记过 {en} 个敌人、{fn} 场（赢 {wn} 场）。")
     log.event("walk", tier=tier.n, steps=steps, pick=pick if pick == "auto" else list(pick), auto=bool(args.auto), survey=survey,
               max_restarts=max_restarts, full=bool(args.full), team=team_mode, defeat_retries=defeat_retries,
               configured_retries=configured_retries, effective_retries=effective_retries, ocr=ocr.available())
@@ -729,14 +745,12 @@ def main() -> int:
     finally:
         if combined is not None:
             combined.close()
-        chars.save()
+        if not chars.save():
+            log.say(f"  本次头像库保存失败。{chars.error}")
         note = ocr.items_problem()                   # “整张图找字”（挂机恢复、战利品清单、公会名字用）这一趟要是没读成，留下原因
         if note:
             log.say(f"  ! 这一趟“整张图找字”没读成（{note}）。不影响走格子和看伤害报告；挂机时自己走回迷宫、读战利品清单上的名字会受影响——把这次的记录给我。")
             log.event("ocr_items", note=note)
-        if flow is not None and getattr(flow, "no_info", None):
-            log.say(f"  这一趟认出了名字、但攻略表里还没有资料的角色（{len(flow.no_info)} 个）：{'、'.join(sorted(flow.no_info))}")
-            log.event("no_info", names=sorted(flow.no_info))
         try:                                         # 小结：每一趟一行，写进 summary.txt，也打在记录最后
             finish = ending if ending != "跑完了" or not code else "出错了"
             recoveries, waits = list(runner.recovery.log), list(hands.waits) if hands is not None else None
