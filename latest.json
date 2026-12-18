@@ -1,0 +1,8 @@
+{
+  "tag": "v2.2.1-aji",
+  "sha256": "af61f5a3bceeb5ec497dc3ec49811509343fbe0f2116288055e5c5d03c44b782",
+  "delta": {
+    "from": "v2.0.3-aji",
+    "sha256": "1c20e2a44e74c8005c6699de3df9d3afe822407406e703fc3746d04011e4698f"
+  }
+}
