@@ -1,8 +1,8 @@
 {
-  "tag": "v2.2.1-aji",
-  "sha256": "af61f5a3bceeb5ec497dc3ec49811509343fbe0f2116288055e5c5d03c44b782",
+  "tag": "v2.2.2-aji",
+  "sha256": "e6c95ef66f0b4dc3c4977454e0b35f8d8dd2d0d4bab578228972c1be6083bd7d",
   "delta": {
-    "from": "v2.0.3-aji",
-    "sha256": "1c20e2a44e74c8005c6699de3df9d3afe822407406e703fc3746d04011e4698f"
+    "from": "v2.2.1-aji",
+    "sha256": "c3641ca3b54878e923f797627f1446b28219200ff64a90f06fdada1836e4ed3c"
   }
 }
