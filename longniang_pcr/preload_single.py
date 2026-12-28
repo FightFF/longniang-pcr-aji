@@ -32,12 +32,28 @@ def capture(data, uid, profile, player, source, equipped, exceeded, error):
         raise error(f"{uid} has non-default EX substats")
 
 
-def bind(model, data, error):
+def bind_pair(pair, data, error):
+    """Attach the same version selector to the frozen two-team worker on first use."""
+    if hasattr(pair, "activate_versions"):
+        return
+    # In the SHA-pinned pair runtime, collect wraps augmented, which owns the
+    # frontline table. Mutate that table, not a detached copy from the archive.
+    from inspect import getclosurevars
+    try:
+        augmented = getclosurevars(pair.forecast.v5.arrays).nonlocals["original"]
+        front = getclosurevars(augmented).nonlocals["features"].profiles
+    except (KeyError, AttributeError, TypeError) as exc:
+        raise error("双队接力模型的前排资料接口不匹配") from exc
+    bind(pair, data, error, pair_front=front)
+
+
+def bind(model, data, error, *, pair_front=None):
     cards=data["cards"]
     from .unit_preload import cards as future_cards
     future = future_cards()
     blocked=set(data["blocked"])
     base=model.forecast.baseline.data
+    front = model._front.profiles if pair_front is None else pair_front
     active={}
     bank={}
     for u,item in {**cards, **future}.items():
@@ -51,7 +67,7 @@ def bind(model, data, error):
                 raw=model.growth.actors[u]
                 dest=u+"/"+p
                 bank[u,p+"/original"]=dict(actor=raw[:3]+[raw[3][p]],panel=base["units"][u]["profiles"][p],
-                    front=model._front.profiles[dest],card=model.forecast.cards.book[dest],
+                    front=front[dest],card=model.forecast.cards.book[dest],
                     measured=model.forecast.v5.measured.get(mkey,model.forecast.v5.missing))
     opening=model.opening
     def activate(st):
@@ -92,10 +108,13 @@ def bind(model, data, error):
             info["profiles"][p]=row["panel"]
             model.growth.actors.setdefault(u,row["actor"][:3]+[{}])[3][p]=row["actor"][3]
             model.forecast.cards.book[dest]=row["card"]
-            model._single_profiles[dest]=model._front.profiles[dest]=row["front"]
+            front[dest]=row["front"]
+            if pair_front is None:
+                model._single_profiles[dest]=row["front"]
             model.forecast.v5.measured[u+("/reference" if p=="account" else "/npc320")]=row["measured"]
             active[u,p]=key
-            model._last.clear()
+            if pair_front is None:
+                model._last.clear()
             model.growth.change.cache_clear()
             model.forecast.cards.profile.cache_clear()
     def select(st,quest):

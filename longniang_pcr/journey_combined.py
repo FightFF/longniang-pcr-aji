@@ -221,6 +221,8 @@ class CombinedPolicy:
         if len(roster) < 10:
             raise Unavailable("无法从名单排出两支五人队")
         if hasattr(type(model), "pair_policy"):
+            from . import preload_single
+            preload_single.bind_pair(model.pair_policy(), self._preload, Unavailable)
             return model.relay(inputs, count=2)
         pool = model.pool(inputs)
         teams = {}
