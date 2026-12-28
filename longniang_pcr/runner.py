@@ -15,6 +15,7 @@ from typing import Any, Callable
 
 import numpy as np
 
+from .device.device import DeviceError, TouchError
 from .human import Human
 from .runlog import RunLog
 from .stop import StopFlag, Stopped
@@ -25,6 +26,10 @@ NBox = tuple[float, float, float, float]         # 1280×720 坐标的 x, y, w, 
 
 class Halt(Exception):
     """拿不准，停下来交给人。"""
+
+
+class PageStall(Halt):
+    """已知页面的交互或读图反复失败。只有明确支持恢复的流程可以处理。"""
 
 
 @dataclass
@@ -132,12 +137,41 @@ class Runner:
     def look(self) -> Seen:
         grabber = getattr(self.dev, "grabber", None)
         before = getattr(grabber, "name", None)
-        img = self.dev.screenshot()
+        start = time.perf_counter()
+        try:
+            img = self.dev.screenshot()
+        except DeviceError as exc:
+            # 设备层已经切过备用通道。这里只重读一次，绝不重放触摸。
+            self.log.event("capture_retry", channel=before, reason=str(exc))
+            self.log.say("      模拟器暂时无法截图，等待 2 秒后重新读取画面。")
+            self.stop.sleep(2.0)
+            self._check_limits()
+            try:
+                img = self.dev.screenshot()
+            except DeviceError as failure:
+                raise Halt(f"多次无法读取模拟器画面，已停止操作。请检查模拟器连接和分辨率。{failure}") from failure
+            self._check_limits()
+        captured = time.perf_counter()
         if grabber is not None and before != grabber.name:
-            self.log.event("capture_fallback", previous=before, current=grabber.name)
-            self.log.say(f"      {before}截图异常，已切换到{grabber.name}。")
+            restored = grabber.name == "MuMu 接口"
+            self.log.event("capture_restored" if restored else "capture_fallback",
+                           previous=before, current=grabber.name)
+            self.log.say(f"      截图通道从{before}切换到{grabber.name}。")
         self.log.keep(img)
-        return Seen(img, self.book.recognize(img))
+        ready = time.perf_counter()
+        result = self.book.recognize(img)
+        end = time.perf_counter()
+        # Sample normal reads, always record stalls. Capture includes retries and conversion.
+        self._frame_count = getattr(self, "_frame_count", 0) + 1
+        if end - start >= .2 or self._frame_count % 100 == 1:
+            channel = getattr(grabber, "name", None)
+            native = getattr(getattr(self.dev, "nemu", None), "frame_ms", None)
+            self.log.event("frame_timing", page=result.page, channel=channel,
+                           frame=self._frame_count, capture_ms=round((captured-start)*1000, 2),
+                           native_read_convert_ms=native if channel == "MuMu 接口" else None,
+                           bookkeeping_ms=round((ready-captured)*1000, 2),
+                           recognize_ms=round((end-ready)*1000, 2))
+        return Seen(img, result)
 
     def observe(self, quiet: bool = False) -> Seen:
         """等到出现一个认识的、可以操作的页面（连续两次看到同一个页面才算数）。
@@ -295,6 +329,15 @@ class Runner:
             self.log.event("slow_capture_recheck", page=seen.page, label=label)
             again = self.look()
 
+    def _touch_failed(self, label, exc):
+        page = None
+        try:
+            page = self.look().page
+        except DeviceError:
+            pass
+        self.log.event("touch_error", label=label, error=str(exc), page=page)
+        raise Halt(f"{exc}。已停止操作，请核对游戏画面。") from exc
+
     # ---- 点 ----
     def swipe(self, seen: Seen, start: tuple[float, float], end: tuple[float, float], label: str,
               duration: float | None = None, on_tick: Any = None, hold_end: float | None = None) -> str:
@@ -333,6 +376,8 @@ class Runner:
         self._own_touch(True)
         try:
             self.human.swipe(d0, d1, duration, on_tick=on_tick, hold_end=hold_end)
+        except TouchError as exc:
+            self._touch_failed(label, exc)
         finally:
             self._own_touch(False)
         self.taps += 1
@@ -387,12 +432,15 @@ class Runner:
         self._own_touch(True)
         try:
             rec = self.human.tap(dbox, label)
+        except TouchError as exc:
+            self._touch_failed(label, exc)
         finally:
             self._own_touch(False)
         self.taps += 1
         self.log.event("tap", page=seen.page, label=label, x=rec.x, y=rec.y, press_ms=round(rec.press_ms, 1),
-                       drift=rec.drift, box=[round(v, 1) for v in dbox], shot=shot)
-        self.log.say(f"      点了 ({rec.x}, {rec.y})，按了 {rec.press_ms:.0f} 毫秒", detail=True)
+                       actual_ms=getattr(rec, "actual_ms", None), down_ms=getattr(rec, "down_ms", None),
+                       up_ms=getattr(rec, "up_ms", None), drift=rec.drift, box=[round(v, 1) for v in dbox], shot=shot)
+        self.log.say(f"      点了 ({rec.x}, {rec.y})，计划按压 {rec.press_ms:.0f} 毫秒", detail=True)
         if not self.step_mode:
             self.log.did(f"  {seen.res.name}：点「{label}」")
         return "tapped"

@@ -277,6 +277,8 @@ def open_nemu(t: Target, rep: Any) -> NemuIpc | None:
                     rec["display_id_error"] = f"{type(e).__name__}: {e}"
             try:
                 call_with_timeout(n.resolution, 10.0)
+            except NemuTimeout:
+                raise  # The original call may still be using this display.
             except Exception as e:  # noqa: BLE001
                 rec["resolution_error"] = f"{type(e).__name__}: {e}"
                 if n.display_id != 0:
@@ -306,6 +308,34 @@ class Grabber:
         self.name = ""
         self._fn: Any = None
         self.native_timed_out = False
+        self.pending_capture = None
+
+    def quarantine(self, exc):
+        self.native_timed_out = True
+        self.pending_capture = getattr(exc, "worker", None)
+
+    def native_idle(self):
+        if self.native_timed_out:
+            if self.pending_capture is None or self.pending_capture.is_alive():
+                return False
+            self.pending_capture = None
+            self.native_timed_out = False
+        return True
+
+    def probe_native(self, size):
+        if self.nemu is None or not self.native_idle():
+            return None
+        try:
+            image = call_with_timeout(self.nemu.capture, 0.5)
+        except NemuTimeout as exc:
+            self.quarantine(exc)
+        except Exception:
+            pass  # Preserve the working ADB channel.
+        else:
+            if self.valid_frame(image, size):
+                self.name, self._fn = "MuMu 接口", self.nemu.capture
+                return image
+        return None
 
     def pick(self, rep: Any | None = None) -> bool:
         return self.pick_frame(rep) is not None
@@ -329,7 +359,7 @@ class Grabber:
                     return img
             except Exception as e:  # noqa: BLE001
                 if isinstance(e, NemuTimeout):
-                    self.native_timed_out = True
+                    self.quarantine(e)
                 if rep is not None:
                     rep.warn(f"截图方式「{name}」不可用：{type(e).__name__}: {e}")
         return None

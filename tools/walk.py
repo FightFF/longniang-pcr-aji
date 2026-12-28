@@ -584,6 +584,7 @@ def main() -> int:
                         auto_equip=auto_equip, settle_score=settle, settle_spend=settle_spend, final_stop=final_stop,
                          resume=resume, combined_policy=combined, estimate=estimate,
                          combined_rewards_required=True,
+                         can_restart=lambda: restarts < max_restarts and (stop_ts is None or time.time() < stop_ts),
                          capture_battle_hud=bool(wk.get("capture_battle_hud", False)))
             adopt, resume = False, False
             try:

@@ -26,6 +26,7 @@ import os
 import struct
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -69,7 +70,9 @@ def call_with_timeout(fn: Callable[..., Any], timeout: float, *args: Any) -> Any
     th.start()
     th.join(timeout)
     if th.is_alive():
-        raise NemuTimeout(f"调用超过 {timeout:.0f} 秒没有返回")
+        error = NemuTimeout(f"调用超过 {timeout:g} 秒没有返回")
+        error.worker = th
+        raise error
     if "error" in box:
         raise box["error"]
     return box.get("value")
@@ -225,8 +228,13 @@ class NemuIpc:
 
     def capture(self) -> np.ndarray:
         """BGR 图（已翻正），独立于内部缓冲区。"""
+        start = time.perf_counter()
         rgba = self.capture_rgba()
-        return cv2.flip(cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR), 0)
+        captured = time.perf_counter()
+        frame = cv2.flip(cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR), 0)
+        self.frame_ms = (round((captured - start) * 1000, 2),
+                         round((time.perf_counter() - captured) * 1000, 2))
+        return frame
 
     # ---- 触摸（坐标怎么对应屏幕，由触摸测试实测决定）----
     def touch_down(self, x: int, y: int) -> int:

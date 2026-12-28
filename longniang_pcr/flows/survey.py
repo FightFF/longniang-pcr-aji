@@ -17,8 +17,9 @@ from typing import Any
 
 import numpy as np
 
+from ..device.device import DeviceError
 from ..plan import KIND_NAMES, AreaMap
-from ..runner import Halt, Runner, Seen
+from ..runner import Halt, PageStall, Runner, Seen
 from ..vision import routes as RT
 from ..vision import tiles as TL
 
@@ -46,7 +47,11 @@ class Tracker:
         self.patched = 0                             # 有几段是靠推的
 
     def tick(self) -> float:
-        img = self.r.dev.screenshot()
+        try:
+            img = self.r.dev.screenshot()
+        except DeviceError as exc:
+            # 拖动中不延长按压，先由滑动流程松手，再重新定位。
+            raise SurveyMismatch("拖动地图时截图中断") from exc
         ph = TL.grid_phase(self.r.book, img)
         self.ticks += 1
         if ph is None or self.phase is None:
@@ -74,7 +79,9 @@ class Tracker:
         end = time.time() + timeout
         while time.time() < end and still < 3:
             self.r.stop.sleep(poll)
-            still = still + 1 if abs(self.tick()) < 1.5 else 0
+            # 看不清网格时 tick 也会返回 0，不能把漏帧当作地图停稳。
+            moved = self.tick()
+            still = still + 1 if not self.gap and abs(moved) < 1.5 else 0
 
 
 class Survey:
@@ -99,6 +106,10 @@ class Survey:
         tiles = TL.find_tiles(self.r.book, self._view(img))
         if self.opening_shift is None:
             return TL.reachable(tiles)
+        # 邀请前人物居中，左边没有走过的列。整列漏计时，后面的格子也会
+        # 恰好停在第一列的位置，甚至行数相同，不能拿它们作归位依据。
+        if any(t.color != "player" and (t.x < 600 or (t.x < 900 and t.kind)) for t in tiles):
+            return []
         return [t for t in tiles if abs(t.x - (640 + TL.COL_DX)) < 35 and t.color != "player"]
 
     def opening_starts(self, img):
@@ -299,17 +310,20 @@ class Survey:
                 r.log.event("survey_failed", area=self.map.area, attempt=attempt, why=str(exc))
                 r.log.say(f"      第 {attempt} 次看图失败：{exc}。重新定位人物。")
                 r.pause(0.35 * attempt)
-                try:
-                    seen = self._recover_home(home, self.starts)
-                except SurveyMismatch as recover_error:
-                    raise Halt(f"第 {attempt} 次看图失败后，{recover_error}") from recover_error
+                seen = self._recover_home(home, self.starts)
                 if seen is None:
+                    return None
+                rc = self._start_tiles(seen.img)
+                if sorted(t.ly for t in rc) != self.starts:
+                    # 人物和亮格的位置已核实，但起始行有出入，不能沿用原图规划。
+                    self.final = seen
+                    r.log.say("      已找回人物，但亮格与扫描前不完全一致，改按当前可见格子继续走。")
                     return None
                 if attempt == 3:
                     self.final = seen
                     r.log.say("      看全图失败，改按当前可见格子继续走")
                     return None
-                rc = self._start_tiles(seen.img)
+                home = rc[0].x
                 self.map = AreaMap(area=self.map.area)
                 self.offset = 0.0
                 self.views = 0
@@ -320,24 +334,63 @@ class Survey:
 
     def _recover_home(self, home: float, rows: list[int]) -> Seen | None:
         r = self.r
-        for step in range(MAX_DRAGS + 1):
+        previous = None
+        # 邀请前的第一列还没有发光，不能把反向搜索途中同一位置的其他列当作起点。
+        opening = self.opening_shift is not None
+        limit = MAX_DRAGS if opening else 2 * MAX_DRAGS
+        for step in range(limit + 1):
             seen = r.look()
             if seen.page != "map":
                 return None
             rc = self._start_tiles(seen.img)
+            if not rc:
+                # 动画或截图丢帧时，先复读，避免一次漏识别就把地图拖离原位。
+                r.stop.sleep(0.2)
+                seen = r.look()
+                if seen.page != "map":
+                    return None
+                rc = self._start_tiles(seen.img)
             if self._at_home(rc, home, rows):
                 return seen
-            if step == MAX_DRAGS:
+            current = sorted(t.ly for t in rc)
+            x = rc[0].x if rc else None
+            r.log.event("survey_recover", area=self.map.area, step=step, home=home,
+                        expected=rows, x=x, rows=current)
+            # 两帧稳定且仍在同一列附近时，可用实测横坐标重新起算。行数有变化
+            # 还需看到左侧相邻的人物，只允许回主循环按实时亮格走。
+            if not opening and rc and abs(home - x) < TL.COL_DX / 3:
+                if previous is not None and previous[1] == current and abs(previous[0] - x) <= 8:
+                    if current == rows:
+                        return seen
+                    player = TL.player_tile(TL.find_tiles(r.book, seen.img))
+                    if (player and abs(x - player.x - TL.COL_DX) <= 40
+                            and (set(current) < set(rows) or set(rows) < set(current))):
+                        return seen
+                previous = (x, current)
+                if step < limit:
+                    r.stop.sleep(0.25)
+                    continue
+            else:
+                previous = None
+            if step == limit:
                 break
-            delta = float(np.clip(home - rc[0].x, -500, 500)) if rc else 500.0
+            if step == MAX_DRAGS and not rc:
+                r.log.say("      尚未找回起点，反向查找可走的亮格。")
+            if opening:
+                # 未点亮的格子无法指示人物位置。向右拖到开局左边界再核对。
+                delta = 500.0
+            else:
+                delta = float(np.clip(home - x, -500, 500)) if rc else (500.0 if step < MAX_DRAGS else -500.0)
             if abs(delta) >= 10:
-                result = r.swipe(seen, (640, 400), (640 + delta, 400), "找回本次看图起点", hold_end=0.3)
+                result = r.swipe(seen, (640, 400), (640 + delta, 400), "找回本次看图起点",
+                                 duration=0.8, hold_end=0.3)
                 if result == "changed":
                     return None
                 if result == "manual":
                     raise Halt("手动拖动，结束本次地图定位")
             r.stop.sleep(0.4)
-        raise SurveyMismatch("找不到扫描前可走的那一列")
+        r.log.shot(seen.img, "survey_home_missing", png=True)
+        raise PageStall("看图后仍无法确认原来可走的那一列")
 
     def _scan(self, seen: Seen, home: float) -> AreaMap | None:
         r = self.r

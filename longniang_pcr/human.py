@@ -67,6 +67,9 @@ class TapRecord:
     box: Box | None = None
     label: str = ""
     t: float = field(default_factory=time.time)
+    actual_ms: float | None = None
+    down_ms: float | None = None
+    up_ms: float | None = None
 
 
 class Human:
@@ -128,27 +131,36 @@ class Human:
         x, y = self.pick_point(box)
         ms = self.press_ms()
         drift = 0
+        start = time.perf_counter()
         try:
             self.dev.down(x, y)
+            down = time.perf_counter()
+            deadline = down + ms / 1000
             if self.rng.random() < self.p.drift_prob:
                 n = self.rng.choice((1, 1, 2, 3))
                 cx, cy = float(x), float(y)
                 slices = sorted(self.rng.uniform(0.15, 0.9) for _ in range(n))
-                used = 0.0
                 for frac in slices:
-                    time.sleep(max(0.0, (frac - used) * ms / 1000.0))
-                    used = frac
+                    delay = down + frac * ms / 1000 - time.perf_counter()
+                    if delay > 0:
+                        time.sleep(delay)
+                    if time.perf_counter() >= deadline:
+                        break
                     cx += self.rng.uniform(-1, 1) * self.p.drift_px / n
                     cy += self.rng.uniform(-0.6, 1) * self.p.drift_px / n
                     self.dev.move(cx, cy)
                     drift += 1
-                time.sleep(max(0.0, (1.0 - used) * ms / 1000.0))
-            else:
-                time.sleep(ms / 1000.0)              # 按压只有几十毫秒，不拆开，保证时长准确
+            left = deadline - time.perf_counter()
+            if left > 0:
+                time.sleep(left)
         finally:
+            releasing = time.perf_counter()
             self.dev.up()
+            released = time.perf_counter()
         self.taps += 1
-        rec = TapRecord(x, y, ms, drift, box, label)
+        rec = TapRecord(x, y, ms, drift, box, label,
+                        actual_ms=round((releasing-down)*1000, 2),
+                        down_ms=round((down-start)*1000, 2), up_ms=round((released-releasing)*1000, 2))
         if self.idle and self.rng.random() < self.p.idle_prob:
             self.wait(self.rng.uniform(self.p.idle_min_s, self.p.idle_max_s))
         return rec

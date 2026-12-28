@@ -19,6 +19,10 @@ class DeviceError(RuntimeError):
     pass
 
 
+class TouchError(DeviceError):
+    """The gesture may already have reached the game. Never replay it."""
+
+
 class DeviceLike(Protocol):
     size: tuple[int, int]
 
@@ -55,6 +59,7 @@ class Device:
         self.grabber = grabber
         self.size: tuple[int, int] = (0, 0)
         self._pressed = False
+        self._probe_at = time.monotonic() + 60
 
     # ---- 连接 ----
     @classmethod
@@ -75,7 +80,11 @@ class Device:
 
     @property
     def can_touch(self) -> bool:
-        return self.nemu is not None
+        if self.nemu is None:
+            return False
+        lib = getattr(self.nemu, "lib", self.nemu)
+        return all(callable(getattr(lib, "nemu_input_event_touch_" + name, None))
+                   for name in ("down", "up"))
 
     def describe(self) -> dict[str, Any]:
         return {"serial": self.target.serial, "index": self.target.index, "android": self.target.android,
@@ -85,24 +94,33 @@ class Device:
     # ---- 截图 ----
     def screenshot(self) -> np.ndarray:
         channel = self.grabber.name
+        if (channel.startswith("ADB") and self.nemu is not None and not self._pressed
+                and time.monotonic() >= self._probe_at):
+            self._probe_at = time.monotonic() + 60
+            img = self.grabber.probe_native(self.size)
+            if img is not None:
+                return img
         for attempt in range(3):
             try:
-                if channel == "MuMu 接口" and self.grabber.native_timed_out:
-                    raise NemuTimeout("上次截图超时，已停用该通道")
+                if channel == "MuMu 接口" and not self.grabber.native_idle():
+                    last = DeviceError("上次截图超时，仍在等待原调用结束")
+                    break
                 img = (call_with_timeout(self.grabber.grab, 5.0) if channel == "MuMu 接口"
                        else self.grabber.grab())
                 if self.grabber.valid_frame(img, self.size):
                     return img
                 last = DeviceError(f"截图无效或分辨率变化：{getattr(img, 'shape', None)}")
             except NemuTimeout as exc:
-                self.grabber.native_timed_out = True
+                self.grabber.quarantine(exc)
                 last = exc
                 break
             except Exception as exc:  # noqa: BLE001
                 last = exc
             if attempt < 2:
                 time.sleep(0.2 * (attempt + 1))
-        # 本次调用内切换。超时的 DLL 线程可能还在写缓冲区，后续只走 ADB。
+        # Never reuse a buffer until the timed-out DLL worker exits.
+        if channel == "MuMu 接口":
+            self._probe_at = time.monotonic() + 60
         img = self.grabber.pick_frame(skip=channel, size=self.size)
         if img is not None:
             return img
@@ -114,21 +132,30 @@ class Device:
         return int(min(max(round(x), 1), w - 2)), int(min(max(round(y), 1), h - 2))
 
     def down(self, x: float, y: float) -> None:
-        if self.nemu is None:
-            raise DeviceError("MuMu 触摸接口没连上，不发触摸。")
+        if not self.can_touch:
+            raise TouchError("MuMu 触摸接口不完整，不发触摸。")
         xi, yi = self._clamp(x, y)
-        self.nemu.touch_down(xi, yi)
-        self._pressed = True
+        self._pressed = True  # Even if the driver fails, Human.finally must release.
+        self._touch("按下", self.nemu.touch_down, xi, yi)
+
+    @staticmethod
+    def _touch(action, fn, *args):
+        try:
+            code = fn(*args)
+        except Exception as exc:
+            raise TouchError(f"MuMu {action}异常：{exc}") from exc
+        if code != 0:
+            raise TouchError(f"MuMu {action}返回 {code}")
 
     def move(self, x: float, y: float) -> None:
         if self.nemu is None or not self._pressed:
             return
         xi, yi = self._clamp(x, y)
-        self.nemu.touch_down(xi, yi)                      # 按住时再发一次 touch_down 就是移动（阶段 0 实测）
+        self._touch("移动", self.nemu.touch_down, xi, yi)  # 按住时再发一次 touch_down 就是移动（阶段 0 实测）
 
     def up(self) -> None:
         if self.nemu is not None and self._pressed:
-            self.nemu.touch_up()
+            self._touch("抬起", self.nemu.touch_up)
         self._pressed = False
 
     # ---- 游戏还在不在前台（闪退恢复用，2026-11-24）：只问系统“现在最前面是哪个应用”、启动游戏，不碰游戏本身 ----
@@ -160,7 +187,7 @@ class Device:
         try:
             self.up()
         finally:
-            if self.nemu is not None:
+            if self.nemu is not None and self.grabber.native_idle():
                 try:
                     self.nemu.disconnect()
                 except Exception:  # noqa: BLE001

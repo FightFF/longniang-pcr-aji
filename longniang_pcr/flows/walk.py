@@ -40,7 +40,7 @@ from enum import Enum, auto
 from inspect import signature
 from itertools import combinations, islice, permutations
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from uuid import uuid4
 
 import cv2
@@ -63,9 +63,9 @@ from .. import strategy as ST
 from .. import joint_boss
 from .. import abilities as AB
 from ..tag_learning import Scope, TagLearning
-from ..runner import Halt, NBox, Runner, Seen
+from ..runner import Halt, NBox, PageStall, Runner, Seen
 from ..mzq_inputs import MZQInputError, player_observations_missing
-from ..score import score_if_cleared
+from ..score import TARGET, score_if_cleared
 from ..vision import cards as CD
 from ..vision import enemy as EN
 from ..vision import battle as VB
@@ -104,6 +104,7 @@ BOX.update({
     "equip.cancel": (95, 620, 200, 36),           # 特别装备设定的「取消」
     "autoequip.ok": (690, 618, 190, 40),          # 自动特别装备设定的「确认」
     "map.boss1": (657, 30, 32, 30), "map.boss2": (811, 30, 32, 30), "map.characters": (38, 637, 34, 32),
+    "map.back": (28, 30, 28, 22),  # 左上角蓝色箭头。右下角的“返回”会结算。
     "monster.close": (586, 624, 100, 30), "end3.retreat": (585, 480, 110, 32),
     "defeat.retry": (960, 636, 230, 40), "defeat.end": (655, 636, 230, 40), "ready.map": (690, 588, 210, 38),
     "win.next": (1010, 636, 200, 38),             # WIN! 的「下一步」
@@ -326,7 +327,8 @@ class Walk:
                  auto_equip: bool = True, settle_score: int = 0, settle_spend: bool = False, final_stop: bool = False,
                  resume: bool = False, tag_learning: TagLearning | None = None,
                  combined_policy: journey_combined.CombinedPolicy | None = None, estimate: bool = True,
-                 combined_rewards_required: bool = False, capture_battle_hud: bool = False):
+                 combined_rewards_required: bool = False, capture_battle_hud: bool = False,
+                 can_restart: Callable[[], bool] | None = None):
         self.r = runner
         self.capture_battle_hud = capture_battle_hud
         if getattr(runner, "book", None) is not None:
@@ -563,6 +565,14 @@ class Walk:
         self.pass_block: str | None = None           # 勾了接着打时：通行证不够出发的那句话先留着，点了「出发」真到了公会选择页（没有进行中的一局）再停
         self.want_retreat = False
         self._retreat_request = None
+        self._stall_counts = Counter()
+        self._stall_panel = False
+        self._stall_resume = None
+        self._stall_home_page = None
+        self._stall_retreat = None
+        self._can_restart = can_restart
+        self._resume_battle = False
+        self._moving = None
         self._map_counts = {}
         self.why_retreat = ""
         self.moves: list[str] = []                   # 走过的格子类型
@@ -781,7 +791,7 @@ class Walk:
         self.r.pause(self.beat)
         return 0
 
-    def _retry_model_scan(self, reason, *, relay):
+    def _retry_model_scan(self, reason, *, relay, stalled=False):
         """重建本次编队，不消耗实战重试次数，也不复用失效的队伍占用。"""
         key = (self.battles, self.attempt, self._boss_teams() if relay else 1)
         if getattr(self, "_model_scan_key", None) != key:
@@ -790,6 +800,8 @@ class Walk:
         self.r.log.event("model_replan", n=self.battles + 1, attempt=self.attempt,
                          relay=relay, reason=reason, scan=self._model_scans)
         if self._model_scans > 2:
+            if stalled:
+                raise PageStall(reason)
             raise Halt(f"L1/L2 两次重扫后仍无法确认阵容，保留本局。{reason}")
         self.r.log.say(f"      {reason}。重新扫描并由 L1/L2 配队（{self._model_scans}/2）。")
         self.team_changed = self.equip_done = self.auto_done = False
@@ -829,7 +841,8 @@ class Walk:
             self.team_changed = self.equip_done = self.auto_done = False
             return
         if self.combined_policy is not None or self.combined_rewards_required:
-            self._retry_model_scan(explanation, relay=True)
+            self._retry_model_scan(explanation, relay=True, stalled=reason in {
+                "boss_tab_unread", "tap_unverified", "unexpected_occupied_row", "member_bar_mismatch"})
             return
         if ("by_name" in (self.joint_boss_scan or {}) and self.tb and
                 reason in ("card_missing_or_ambiguous", "card_unavailable", "tap_unverified")):
@@ -1183,6 +1196,7 @@ class Walk:
         last_tm: int | None = None                   # 计时器上一次读到的数，和它最后一次变化是什么时候
         last_tick = t0
         said_long = False
+        grace_until = None
         sample_second = None
         kind = self.battle_kind
         capture_hud = self.capture_battle_hud
@@ -1294,10 +1308,18 @@ class Walk:
                     r.log.say(f"      …这场已经打了 {now - t0:.0f} 秒，比平常久；计时器还在走，接着等（最多等到 {2 * cap:.0f} 秒）")
                     r.log.event("battle_long", seconds=round(now - t0, 1), cap=cap, teams=teams, timer=last_tm)
             if over or now - last_battle > 60.0:
+                # 截图或结算动画偶尔会跨过超时线。只追加一次被动观察，不发战斗操作。
+                if grace_until is None:
+                    grace_until = now + 15.0
+                    r.log.say("      战斗画面延迟，额外等 15 秒确认结果。")
+                    r.log.event("battle_grace", seconds=round(now - t0, 1), timer=last_tm)
+                if now < grace_until:
+                    r.pause(0.5)
+                    continue
                 files = r.log.dump_recent("battle")
                 r.log.event("halt", why="battle", shots=files, seconds=round(now - t0, 1), cap=cap, teams=teams)
                 if now - last_battle > 60.0:
-                    raise Halt("战斗画面离开超过 1 分钟还没出现 WIN!（可能是打输了，失败画面我还没见过）")
+                    raise Halt("战斗画面消失后仍未确认胜负，无法安全回图，保留本局")
                 how = f"首领战派了 {teams} 队，每队按 {self.battle_timeout:.0f} 秒算" if teams > 1 else f"一场按 {self.battle_timeout:.0f} 秒算"
                 still = "计时器还在走，但已经等到两倍了" if now - last_tick <= self.BATTLE_TICK else f"计时器也有 {now - last_tick:.0f} 秒没动过了"
                 frozen = ""
@@ -1566,8 +1588,17 @@ class Walk:
         r = self.r
         key, score, sure = r.book.opening_count(s.img)
         if key is None or sure < 0.3:
-            r.log.shot(s.img, "pick3_count_unreadable", png=True)
-            raise Halt(f"「角色选择」右上角的已选人数没认出来（相似度 {score:.2f}）")
+            for delay in (0.4, 0.8, 1.2):
+                r.pause(delay)
+                s = r.look()
+                if s.page != "dlg_pick3" or s.res.busy:
+                    return
+                key, score, sure = r.book.opening_count(s.img)
+                if key is not None and sure >= 0.3:
+                    break
+            else:
+                r.log.shot(s.img, "pick3_count_unreadable", png=True)
+                raise Halt(f"角色选择页连续四次未能确认已选人数（相似度 {score:.2f}），保留本局")
         n = int(key[-1])
         if n >= 3:
             self._clear_opening()
@@ -1774,7 +1805,7 @@ class Walk:
                     r.log.say("      找回发光格子，继续走。")
                     return
         r.log.shot(s.img, "map_no_glow", png=True)
-        raise Halt("地图往返找过以后，仍然没看到发光（能走）的格子。请拖回人物所在的位置再试")
+        raise PageStall("地图往返找过以后，仍然没看到发光（能走）的格子")
 
     def _request_retreat(self, s, box, label):
         self._retreat_request = None
@@ -1792,16 +1823,29 @@ class Walk:
         if not self.want_retreat or self._retreat_request != expected:
             r.log.event("retreat_blocked", reason="no_matching_request")
             raise Halt("撤退弹窗与当前行程的撤退请求不匹配，未确认，保留本局")
-        refund, button = (k in r.book.marks and r.book.has_mark(s.img, k)
-                          for k in ("end3_refund", "end3_retreat"))
-        if refund and button:
-            box, label = BOX["end3.retreat"], "撤退（无报酬，退回通行证）"
-        elif not refund and not button and r.book.has_mark(s.img, "end_refund"):
-            box, label = BOX["end.ok"], "确认（撤退，退回通行证）"
-        else:
+        box = None
+        for delay in (0, 0.5, 1.0):
+            if delay:
+                r.pause(delay)
+                fresh = r.look()
+                if fresh.page != "dlg_end" or fresh.res.busy:
+                    break
+                self._sync_hands(fresh.page)
+                s = fresh
+            refund, button = (k in r.book.marks and r.book.has_mark(s.img, k)
+                              for k in ("end3_refund", "end3_retreat"))
+            if refund and button:
+                box, label = BOX["end3.retreat"], "撤退（无报酬，退回通行证）"
+                break
+            if not refund and not button and r.book.has_mark(s.img, "end_refund"):
+                box, label = BOX["end.ok"], "确认（撤退，退回通行证）"
+                break
+        if box is None:
             r.log.shot(s.img, "end_without_refund", png=True)
             raise Halt("撤退按钮或退票提示不完整，未确认，保留本局")
         self._retreat_request = None
+        if self._stall_retreat is not None:
+            self._check_stall_restart(self._stall_retreat)
         if r.tap(s, box, label) == "tapped":
             self.ended = True
         r.wait_leave(s.page)
@@ -1927,9 +1971,7 @@ class Walk:
         r.log.say(f"      能走的格子有 {len(rc)} 个（{names}）"
                   + (f"；按路线走{t.row_name}边，后面是 {self._plan_text(self.plan)}" if self.plan and self.plan.path else ""))
         self.pending = t
-        if t.label == "boss" and self.team_mode == "role":
-            self._start_boss_preview(chars_now)
-        elif t.label == "normal" and self.team_mode == "role":
+        if t.label == "normal" and self.team_mode == "role":
             self._start_road_preview(chars_now)
         self._tap_wait(s, t.tap_box, f"第 {len(self.moves) + 1} 格：{t.row_name}边那格（{LABEL_NAMES[t.label]}）", think=True, timeout=6.0)
 
@@ -2010,8 +2052,17 @@ class Walk:
         r = self.r
         key, score, sure = r.book.classify(s.img, MOVE_KEYS)
         if key is None or sure < 0.25:
-            r.log.shot(s.img, "move_type_unreadable", png=True)
-            raise Halt(f"「移动目标确认」里写的格子类型没认出来（相似度 {score:.2f}，把握 {sure:.2f}）")
+            for delay in (0.4, 0.8, 1.2):
+                r.pause(delay)
+                s = r.look()
+                if s.page != "dlg_move" or s.res.busy:
+                    return
+                key, score, sure = r.book.classify(s.img, MOVE_KEYS)
+                if key is not None and sure >= 0.25:
+                    break
+            else:
+                r.log.shot(s.img, "move_type_unreadable", png=True)
+                raise PageStall(f"移动目标连续四次未读清（相似度 {score:.2f}，把握 {sure:.2f}）")
         kind = key[5:]
         r.log.say(f"      这一格是：{MOVE_NAMES[kind]}")
         r.log.event("move_type", kind=kind, score=round(score, 3), sure=round(sure, 3))
@@ -2039,11 +2090,15 @@ class Walk:
             self._tap_wait(s, BOX["move.cancel"], "取消（这个首领不打）")
             return
         if r.tap(s, BOX["move.ok"], f"确认（移动到{MOVE_NAMES[kind]}）") != "changed":
-            self._enter_tile(kind)
-            self.arriving, self.arrive_wait = True, 0
+            # 等主循环确认已离开弹窗。wait_leave 可能只看到了过渡帧。
+            self._moving = kind, self.hands_seen
+            # Keep both map and confirmation touches clear of the CPU-heavy planner.
+            if kind == "boss" and self.team_mode == "role":
+                self._start_boss_preview(self._map_counts.get("chars"))
             r.wait_leave(s.page)
 
     def _enter_tile(self, kind: str) -> None:
+        self._resume_battle = False
         self.moves.append(kind)
         if kind != "normal":
             self.road_preview = None
@@ -2487,6 +2542,8 @@ class Walk:
         key = tab, tb["scroll"]
         count = waits.get(key, 0)
         if count >= (6 if unlabeled else 1):
+            if unlabeled:
+                tb["unread_portraits"] = True
             return False
         waits[key] = count + 1
         self.r.pause(0.30)
@@ -2518,7 +2575,7 @@ class Walk:
                 self._named_rescan("tab_unverified")
                 return
             self.r.log.shot(s.img, "team_tab_stuck", png=True)
-            raise Halt("队伍编组上面的页签点了很多次都没切过去，停下")
+            raise PageStall("编队页签反复点击未切换")
         if self.r.tap(s, CD.tab_box(name, boss), f"名单页签「{TAB_CN[name]}」") != "changed":
             tb["scroll"], tb["seek"] = 0, 0          # 换了页签，名单回到最上面
         self._settle_list(name, boss)
@@ -2806,7 +2863,7 @@ class Walk:
         self.r.log.event("model_team_rescan", reason=reason, team_no=tb["boss_tab"] or 1,
                          expected=wanted, actual=actual)
         if tb.get("model_rescanned"):
-            raise Halt("重新扫描后成员栏仍无法核对，请手动检查编队。")
+            raise PageStall("重新扫描后成员栏仍无法核对")
         self.r.log.say("      实际成员栏无法与目标阵容核对，切回「全部」重新扫描名单。")
         self.tb = self._new_tb(tb["boss_tab"])
         self.tb.update(phase="rescan", tabs=list(CD.ATTRS), named_rescan=True, model_rescanned=True, verify_members=True)
@@ -2867,6 +2924,7 @@ class Walk:
                tuple(sorted(self._relic_mods().items())))
         if self.boss_preview and self.boss_preview[0] == key:
             return
+        preparing = time.monotonic()
         # Resolve learned weights on the game thread (SQLite connection owner).
         # The worker receives detached units and tactics only; it cannot tap or log.
         context = copy(self)
@@ -2886,7 +2944,9 @@ class Walk:
         future = worker.submit(context._plan_named_rows, rows, None)
         worker.shutdown(wait=False)
         self.boss_preview = key, rows, future, started
-        self.r.log.event("boss_preview_start", enemy=enemy, count=chars_now, teams=key[2])
+        self.r.log.event("boss_preview_start", enemy=enemy, count=chars_now, teams=key[2],
+                         prepare_ms=round((started-preparing)*1000, 2),
+                         submit_ms=round((time.monotonic()-started)*1000, 2))
 
     def _use_boss_preview(self):
         key, rows, future, started = self.boss_preview
@@ -3288,7 +3348,7 @@ class Walk:
                 tb["clears"] += 1
                 if tb["clears"] > 8:
                     r.log.shot(s.img, "team_clear_stuck", png=True)
-                    raise Halt("成员栏里的人点了好几次都没下去，停下")
+                    raise PageStall("编队成员反复点击未下场")
                 last = max(i for i, m in enumerate(members) if m is not None)
                 r.tap(s, members[last].tap_box, f"成员栏第 {last + 1} 个先下场（{'这一队重新编' if fill else '这一队留空'}）")
                 self.team_changed = True
@@ -3309,10 +3369,15 @@ class Walk:
                 tb.update(tabs=tabs, ti=len(tabs), screens=0, eff=[], named_direct="road-preview",
                           road_plan=road, by_name=road[4])
             kind = self.battle_kind
+            # 人数不足可能触发撤退，不能仅用缓存名单佐证地图读数。
+            expected = self.hud.get("chars")
+            verify_short = (self.combined_policy is not None and kind == "extreme" and not is_boss
+                            and self.moves[-1:] == ["extreme"] and not self.arena_event
+                            and (expected in (1, 2, 3, 4) or (expected == 5 and self.attempt > 0)))
             named_battle = ((not is_boss and (kind == "extreme" or kind == "normal" and self.attempt > 0))
                             or (boss == 1 and kind == "boss" and self.attempt > 0 and self._boss_teams() == 1))
             if (tb["tabs"] is None and cur is not None and not tb.get("named_rescan")
-                    and self.joint_boss_scan is None and named_battle
+                    and self.joint_boss_scan is None and named_battle and not verify_short
                     and self.run_units and not (self.unknown_joins or self.run_unnamed)
                     and self.hud.get("chars") == len(self.run_units) and not (self.took_over and not self.moves)):
                 weights = self._tag_weights(self.battle_kind, self._learning_enemy(), boss or 1)
@@ -3398,6 +3463,16 @@ class Walk:
                     joint = self.joint_boss_scan
             if joint is not None:
                 units, context, weights = joint["rows"][boss]
+            # 事件战也借用 extreme 标记。只在地图极难格且名单与地图人数一致时撤退。
+            if (verify_short and not named and not tb.get("unread_portraits")
+                    and len(self.run_units) <= len(units) == len(tb["pool"])
+                    and (roster := self._complete_roster(units))):
+                if len(roster) < 5:
+                    self._restart_after_mzq(f"极难战需要 5 人，已核实本局只有 {len(roster)} 人")
+                    return
+                if self._proposal_signature(roster, False) in self._failed_signatures(relay=False):
+                    self._restart_after_mzq("极难战仅有的 5 人阵容已经实战失败，无人可替换")
+                    return
             if self.attempt and (not is_boss or boss == 1) and not tb.get("retry_logged"):
                 failed = sorted(self._failed_signatures(relay=self._multi_boss()))
                 excluded = [" → ".join("、".join(team) for team in formation) for formation in failed]
@@ -3705,7 +3780,7 @@ class Walk:
                         self._model_team_rescan("tap_unverified", members)
                         return
                     r.log.shot(s.img, "team_tap_no_effect", png=True)
-                    raise Halt("点了名单里的角色，对勾一直没有变化，停下")
+                    raise PageStall("编队角色点击后对勾一直没有变化")
                 tb["pending"], tb["tries"] = None, 0
                 self.team_changed = True
             if tb["queue"]:
@@ -3734,7 +3809,7 @@ class Walk:
                         raise Halt("队伍已经满了，但是分不出该请谁下场，停下")
                     tb["clears"] += 1
                     if tb["clears"] > 8:
-                        raise Halt("成员栏里的人点了好几次都没下去，停下")
+                        raise PageStall("编队成员反复点击未下场")
                     r.tap(s, members[slot].tap_box, f"成员栏第 {slot + 1} 个下场（{members[slot].text}，不在这一场的名单里）")
                     self.team_changed = True
                     r.pause(self.beat)
@@ -6074,12 +6149,19 @@ class Walk:
                     entry = by_team.setdefault(row, {})
                     entry.update({key: value for key, value in lineup.items() if value is not None})
             self._finish_defeat_report()
-            if self.attempt <= self._retries() and self.battle_kind == "boss" and (self.area == 5 or not self.reroll["boss3_single"]):
-                # 首领战输了：下一次多编一队。区域 3 首领以前第一、二档只用一队打（凹分要一队过）——2026-11-27 用户定的：
-                # “三层 boss 一队过不了就重开……不再作为默认选项”，勾了（boss3_single）才只用一队
-                self.boss_extra += 1
-                if self.area != 5:
-                    r.log.say(f"      区域 3 首领本次未通关，重打准备编 {self._boss_teams()} 队。")
+            if (self.attempt <= self._retries() and self.battle_kind == "boss"
+                    and (self.area == 5 or not self.reroll["boss3_single"]) and self._boss_teams() < 3):
+                count = self._boss_teams()
+                needed = 5 * (count + 1)
+                available = self.hud.get("chars") or 0
+                # 接力提名要求每队五名不同的已识别角色。人数存疑时保留原队数换阵。
+                if self.combined_policy is not None:
+                    available = min(available, len(self.run_units))
+                if available >= needed:
+                    self.boss_extra += 1
+                    r.log.say(f"      区域 {self.area} 首领本次未通关，重打准备编 {self._boss_teams()} 队。")
+                else:
+                    r.log.say(f"      尚未确认有 {needed} 名可用角色，保留 {count} 队换阵重打。")
         kind = KIND_CN.get(self.battle_kind, self.battle_kind) + (f"·{self.enemy}" if self.enemy else "")
         if self.attempt <= self._retries():
             if self.battle_kind == "boss":
@@ -6159,7 +6241,7 @@ class Walk:
             return
         self.retry_clear_steps += 1
         if self.retry_clear_steps > 18:
-            raise Halt(f"编队前没能确认队伍 {self.retry_clear_tabs[0]} 已清空，请检查编队页面")
+            raise PageStall(f"编队前没能确认队伍 {self.retry_clear_tabs[0]} 已清空")
         target = self.retry_clear_tabs[0]
         if current != target:
             self._select_boss_tab(s, target, f"重排前切到队伍 {target}")
@@ -7291,15 +7373,199 @@ class Walk:
             r.log.event("done", **self.result)
             return self.result
 
+    def _stall_position(self):
+        return self.area, len(self.moves), self.battles, self.attempt, self.hands_seen
+
+    def _recover_stall(self, s: Seen, reason: str, *, repeated_page=False) -> None:
+        """先局部刷新；同一进度连续失败时，经迷宫首页续打一次。"""
+        r = self.r
+        if (not self.seen_confirm or not self.seen_pick3 or self.opening_map or self.ended
+                or self.cleared or self.fighting or self.rejoin or self.want_retreat
+                or s.page not in ("map", "dlg_move", "dlg_team", "battle_ready")):
+            raise Halt(f"{reason}，当前状态不适合自动恢复，保留本局")
+        position = self._stall_position()
+        r.pause(1.2)
+        fresh = r.look()
+        if fresh.page != s.page or fresh.res.busy:
+            return
+        self._sync_hands(fresh.page)
+        if position != self._stall_position():
+            return
+        if fresh.page == "map" and not {"map_retreat", "map_return"} <= fresh.res.hits.keys():
+            raise Halt(f"{reason}，地图按钮未确认，保留本局")
+        key = position, fresh.page
+        self._stall_counts[key] += 1
+        count = self._stall_counts[key]
+        r.log.event("page_stall", page=fresh.page, reason=reason, count=count, area=self.area,
+                    moves=len(self.moves), attempt=self.attempt)
+        if count >= 3:
+            if self.at_final or self.settled or self.area not in range(1, 6):
+                raise Halt(f"{reason}，处于终局或区域未确认，保留本局")
+            if self._stall_resume and self._stall_resume[0] == position and (
+                    repeated_page or fresh.page != self._stall_home_page):
+                raise Halt("续进后没有确认同一故障持续发生，保留本局")
+            self._recover_via_home(fresh, position, reason)
+            return
+        r.log.say(f"      {reason}。重新进入页面（{count}/2），保留本局进度。")
+        self.tb = self.road_preview = self.boss_preview = None
+        self.map_idle = self.arrive_wait = 0
+        if fresh.page in ("map", "dlg_move"):
+            self.pending = None
+            self.area_map = self.plan = None
+            self.visible_route_area = self.area
+            if fresh.page == "dlg_move":
+                if self._tap_wait(fresh, BOX["move.cancel"], "取消移动，回地图重新识别") == "tapped":
+                    self._moving = None
+            else:
+                self._stall_panel = self._tap_wait(
+                    fresh, BOX["map.characters"], "打开角色面板后重新进入地图") == "tapped"
+        elif fresh.page == "dlg_team":
+            self._model_scans = 0
+            self.team_expect, self.team_retry, self.team_empty = None, 0, 0
+            if self.battle_kind == "boss":
+                self._prepare_boss_teams()
+            self._tap_wait(fresh, BOX["team.cancel"], "取消编队，回准备页重读名单")
+        else:
+            # 准备页本身没有待取消的弹窗。让主循环重读敌阵，不重复记录移动。
+            self.enemy_done, self.enemy_tries = False, 0
+            r.pause(1.0)
+
+    @staticmethod
+    def _map_back_visible(img):
+        # 1280×720 归一化坐标，要求白底和蓝箭头同时出现。
+        b, g, red = cv2.split(to_norm(img)[12:71, 5:76].astype(np.int16))
+        blue = (b > 180) & (b - red > 70) & (g - red > 30)
+        white = (b > 205) & (g > 205) & (red > 205)
+        return blue.mean() > 0.08 and white.mean() > 0.24
+
+    def _check_recovery(self, s, position, expected):
+        self._sync_hands(s.page)
+        if (position != self._stall_position() or self.rejoin or self.fighting or self.ended
+                or (self.afk is not None and self.afk.recovering) or self.cleared
+                or self.want_retreat or self.settled or self.at_final or self._moving):
+            raise Halt("恢复期间行程已变化，保留本局")
+        if s.page != expected or s.res.busy:
+            raise Halt(f"恢复时出现「{s.res.name}」，未继续操作，保留本局")
+        if expected == "map" and (not {"map_retreat", "map_return"} <= s.res.hits.keys()
+                                  or TL.area_number(self.r.book, s.img) != self.area):
+            raise Halt("恢复时地图区域或按钮未确认，保留本局")
+
+    def _recover_via_home(self, s, position, reason):
+        """严格单向跳转，各按钮只点一次。没有确认原局时不选公会、不确认出发。"""
+        r = self.r
+        origin = s.page
+        resumed = self._stall_resume is not None and self._stall_resume[0] == position
+        if resumed:
+            self._check_stall_restart(position)
+        else:
+            r.log.say(f"      {reason}。尝试从黎明界主页重新进入本局。")
+
+        def advance(screen, box, label, expected):
+            if self._tap_wait(screen, box, label) != "tapped":
+                raise Halt("恢复期间画面或操作已变化，保留本局")
+            if screen.page == "dlg_move":
+                self._moving = None
+            after = r.observe()
+            if after.page == screen.page:
+                r.wait_leave(after.page, 5.0)
+                after = r.observe()
+            self._check_recovery(after, position, expected)
+            return after
+
+        battle = s.page in ("dlg_team", "battle_ready")
+        if s.page == "dlg_team":
+            s = advance(s, BOX["team.cancel"], "取消编队，返回战斗准备", "battle_ready")
+        if s.page == "battle_ready":
+            s = advance(s, BOX["ready.map"], "查看地图，保留当前战斗", "map")
+        elif s.page == "dlg_move":
+            s = advance(s, BOX["move.cancel"], "取消移动，返回地图", "map")
+        self._check_recovery(s, position, "map")
+        if resumed:
+            self._early_stall_restart(s, position, reason, origin)
+            return
+        if not self._map_back_visible(s.img):
+            raise Halt("地图左上角返回箭头未确认，保留本局")
+        home = advance(s, BOX["map.back"], "左上角返回黎明界主页，保留本局", "lab_home")
+        if not {"lab_go", "lab_alpha"} <= home.res.hits.keys():
+            raise Halt("未确认黎明界主页的出发入口，保留本局")
+        advance(home, BOX["lab_home.go"], "出发，续打原局", "map")
+        self._stall_resume = position, time.monotonic()
+        self._stall_home_page = origin
+        self._stall_counts.clear()
+        self._resume_battle = battle
+        self.pending = self.tb = self.road_preview = self.boss_preview = None
+        self.map_idle = self.arrive_wait = self._model_scans = 0
+        self.arriving = self.enemy_done = False
+        if battle and self.battle_kind == "boss":
+            self._prepare_boss_teams()
+        r.log.event("stall_resumed", area=self.area, moves=len(self.moves), battle=battle)
+        r.log.say(f"      已回到区域 {self.area}，继续原局。")
+
+    def _check_stall_restart(self, position):
+        # 恢复只允许放弃尚在前两区的低分开局。续打、掉线后及手动接管过的局无法可靠估分。
+        if (self.area not in (1, 2) or len(self.moves) >= 11 or self.took_over or self.pass_unsure
+                or self.hands_seen or self.final_score is not None or self.at_final or self.settled
+                or not self._can_restart or not self._can_restart() or not self._stall_resume
+                or self._stall_resume[0] != position or position != self._stall_position()
+                or time.monotonic() - self._stall_resume[1] < 60):
+            raise Halt("回到原局后仍然卡顿，未满足早期重开条件，保留本局")
+
+    def _early_stall_restart(self, s, position, reason, origin):
+        previous = None
+        for delay in (0, 1.5):
+            if delay:
+                self.r.pause(delay)
+                s = self.r.look()
+            self._check_recovery(s, position, "map")
+            if origin in ("map", "dlg_move") and TL.reachable(TL.find_tiles(self.r.book, s.img)):
+                raise Halt("地图已出现可走亮格，取消卡顿撤退，保留本局")
+            self._read_hud(s.img)
+            counts = self._map_counts.get("chars"), self._map_counts.get("relics")
+            if (None in counts or counts[0] <= 0 or (previous and counts != previous)):
+                raise Halt("地图人数或遗物数量未稳定，保留本局")
+            previous = counts
+        score = score_if_cleared(*counts, self.moves.count("normal"), self.moves.count("extreme"))
+        if score >= min(TARGET, self.settle_score or TARGET):
+            raise Halt(f"当前资源折算分数已达 {score:,}，取消卡顿撤退，保留本局")
+        self._check_stall_restart(position)
+        self._stall_retreat = position
+        self.want_retreat = self.restart = True
+        self.why_retreat = f"区域 {self.area} 回到原局后仍卡顿，{reason}"
+        self._request_retreat(s, BOX["map.retreat"], "早期卡顿重开，等待核实退票弹窗")
+        if not self._retreat_request:
+            raise Halt("未确认撤退请求已发出，保留本局")
+
     def _loop(self, t_start: float) -> dict[str, Any]:
         r = self.r
         last, same = "", 0
+        route_position, route_page, switches = None, "", 0
         last_bet_page = ""
         while True:
             s: Seen = r.observe()
             self._poll_combined_review()
             page = s.page
             self._sync_hands(page)
+            if self._stall_retreat is not None and not self.ended and page != "dlg_end":
+                raise Halt("卡顿撤退后未见匹配的退票弹窗，不重复点击，保留本局")
+            if self._moving and page != "dlg_move":
+                kind, hands = self._moving
+                self._moving = None
+                if (hands == self.hands_seen and page not in OUTSIDE and not self.rejoin
+                        and not (self.afk is not None and self.afk.recovering)):
+                    self._enter_tile(kind)
+                    self.arriving, self.arrive_wait = True, 0
+            # 页面交替会绕开同页次数上限。只统计未发生移动、战斗或重试进度的连续跳转。
+            if page in ("map", "dlg_move", "battle_ready", "dlg_team", "dlg_status"):
+                position = self._stall_position()
+                if position != route_position:
+                    route_position, switches = position, 0
+                elif page != route_page:
+                    switches += 1
+                    if switches > 12:
+                        raise Halt("地图和编队页面反复切换但没有进展，停止点击，保留本局")
+                route_page = page
+            else:
+                route_position = None
             if page not in ("dlg_end", "map", "defeat", "loading", "unknown"):
                 self._retreat_request = None
             self.relics.page(page)
@@ -7312,9 +7578,23 @@ class Walk:
             self._waiting_combined_review = False
             self._waiting_combined_reward = False
             last = page
-            if same > SAME_LIMIT.get(page, SAME_DEFAULT):
+            limit = SAME_LIMIT.get(page, SAME_DEFAULT)
+            if same > limit:
+                # 最后一次点击可能仍在排队。仅多等一轮，不重复点击，也不抹掉累计次数。
+                if same == limit + 1 and r.wait_leave(page, 3.0):
+                    continue
                 r.log.shot(s.img, f"stuck_{page}", png=True)
-                raise Halt(f"在「{s.res.name}」上点了 {same - 1} 次画面都没变（按钮可能是灰的，或者这个页面我处理得不对），停下")
+                self._recover_stall(s, f"连续 {same - 1} 次观察仍停在「{s.res.name}」", repeated_page=True)
+                last, same = "", 0
+                continue
+            if self._stall_panel:
+                if page == "dlg_status":
+                    self._tap_wait(s, RL.STATUS_CLOSE, "关闭角色面板，重新进入地图")
+                    continue
+                self._stall_panel = False
+            if page == "dlg_move" and self._moving:
+                r.wait_leave(page, 3.0)
+                continue
             if self.bet_watch > 0:                   # 刚押过金币：后面出什么画面还没见过，各存一张原图（回到地图为止）
                 if page == "map":
                     self.bet_watch = 0
@@ -7446,10 +7726,15 @@ class Walk:
                 if page == "dlg_items" and not self.cleared:
                     self.relics.note("获得道具", s.img)
                 self._tap_wait(s, BOX["dialog.outside"], f"点对话框外面关掉「{s.res.name}」")
-            elif page == "map":
-                self._on_map(s)
-            elif page == "dlg_move" and self.seen_pick3:
-                self._on_move(s)
+            elif page == "map" or (page == "dlg_move" and self.seen_pick3):
+                try:
+                    if page == "map":
+                        self._on_map(s)
+                    else:
+                        self._on_move(s)
+                except PageStall as exc:
+                    self._recover_stall(s, str(exc))
+                    last, same = "", 0
             elif page == "battle_ready" and self.seen_pick3:
                 self.team_changed = self.equip_done = self.auto_done = False
                 self.team_retry, self.team_expect = 0, None
@@ -7460,7 +7745,10 @@ class Walk:
                     self._tap_wait(s, BOX["ready.map"], "查看地图（不打了，回地图撤退）")
                     continue
                 # 续打时重开脚下的战斗格会直接进准备页，跳过移动确认。
-                if self.pending is not None and self.pending.label in ("normal", "extreme", "boss"):
+                if self._resume_battle:
+                    self.pending = None
+                    self._resume_battle = False
+                elif self.pending is not None and self.pending.label in ("normal", "extreme", "boss"):
                     self._enter_tile(self.pending.label)
                 self.weak = CD.weak_attr(r.book, s.img)
                 if self.weak:
@@ -7483,7 +7771,11 @@ class Walk:
             elif page == "dlg_team" and self.seen_pick3:
                 if self.combined_policy is None or self.advisor is None:
                     raise Halt("未加载 L1/L2 编队输入，保留本局。")
-                self._on_team(s)
+                try:
+                    self._on_team(s)
+                except PageStall as exc:
+                    self._recover_stall(s, str(exc))
+                    last, same = "", 0
             elif page == "dlg_sort" and self.seen_pick3:
                 self._on_sort(s)
             elif page == "dlg_equip" and self.seen_pick3:
