@@ -1,4 +1,4 @@
-# 龙娘 PCR · 阿吉魔改版（V2.2.1-aji）
+# 龙娘 PCR · 阿吉魔改版（V2.2.2-aji）
 
 面向《公主连结》国服**黎明界迷宫（难度 5）**的自动挂机与高分决策助手（Windows 64 位）。
 
@@ -18,9 +18,15 @@
 
 ---
 
-## V2.2.1-aji 相比上次 GitHub 正式版（V2.0.3-aji）的主要更新
+## V2.2.2-aji 正式版
 
-完整逐项说明见 [docs/UPDATE-2.2.1-aji.md](docs/UPDATE-2.2.1-aji.md) 与 [CHANGELOG.md](CHANGELOG.md)：
+本次加入招募长期复评、三排商店连续购买优化和刷新费用复核，修复三选一界面错位、遗物星级误识别和套装跨档估值问题。核心模型沿用 V2.2.1-aji。详见 [更新记录](CHANGELOG.md)。
+
+招募三选一会评估新人对后续极难、首领和接力阵容的帮助。复评最多等待 2.5 秒，超时沿用已有选择。详见 [2.2.2 更新说明](docs/UPDATE-2.2.2-aji.md)。
+
+## V2.2.1-aji 相比 V2.0.3-aji 的主要更新
+
+历史更新见 [CHANGELOG.md](CHANGELOG.md)。
 
 - **开局选人升级**：引入分阶段扩池与早败/超时风险复评，并在实机端改为看完两位首领后异步预计算，实际节省的等待时间尚未量化。
 - **三区首领救场**：开启 MZQ 后，仅在三区单队首领常规六队试打全部失败时，追加一轮最多三支不同的模型队。极难、五区首领和多队接力不追加。
@@ -38,7 +44,7 @@
 - 首次启动需联网自动配置独立 Python 运行环境（内置国内镜像，约占 500 MB 磁盘空间）。
 
 ### 2. 下载、安装与升级
-下载 [完整压缩包 `longniang-pcr-aji-v2.2.1.zip`](https://github.com/FightFF/longniang-pcr-aji/releases/download/v2.2.1-aji/longniang-pcr-aji-v2.2.1.zip)。
+下载 [V2.2.2-aji 完整压缩包](https://github.com/FightFF/longniang-pcr-aji/releases/download/v2.2.2-aji/longniang-pcr-aji-v2.2.2.zip)。从 2.2.1 升级可直接点击「检查更新」。同版本测试版请下载完整包解压到新目录。
 
 - **全新安装**：**完整解压**到独立文件夹（不要在压缩包里直接运行），双击 `龙娘pcr.exe`。若 Windows 提示无数字签名，点「更多信息」→「仍要运行」。首次启动会弹出黑框配置环境，完成后自动进入主界面。
 - **在线更新**：`V2.0.3-aji` 及以上版本可在界面点击「检查更新」，确认后自动校验 SHA-256、备份并安装（支持差异包增量更新，也可在 `config/settings.json` 中配置 `auto_install` / `update_check`）。

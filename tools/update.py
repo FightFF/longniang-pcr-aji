@@ -348,6 +348,8 @@ def check_package(pkg: Path, want: tuple[int, ...], have: tuple[int, ...] | None
     if want >= (2, 2, 1):
         required += ("data/unit-versions.json", "longniang_pcr/opening_future.py",
                      "reference-data/cn-opening-index.dat")
+    if want >= (2, 2, 2):
+        required += ("longniang_pcr/recruit_horizon.py",)
     for n in required:
         if not (pkg / n).is_file():
             raise UpdateError(f"新版本的包里少了 {n}，不换")

@@ -478,6 +478,8 @@ def main() -> int:
     shop_cfg = wk.get("shop") if isinstance(wk.get("shop"), dict) else {}
     log.say("  商店：" + ("先买划算的商品，更新前保住买得起的遗物。最后一个区域把剩的金币花掉。"
                          "每次点「确认」前核对金额，对不上就取消。" if shop_cfg.get("buy", True) else "设置里关了购买，路过只关掉。"))
+    from longniang_pcr import unit_preload
+    unit_preload.sync_cn(log.say, stop.check)
     chars = load_walk_chars(state_dir)
     if team_mode == "role":
         report_roster(log, chars)

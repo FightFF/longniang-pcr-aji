@@ -14,6 +14,7 @@ def encode(bank, st, area, kind, teams, raw, first, targets):
     top = set(st.get('exceeded',()))
     def key(u,p):
         k=u+'/'+p
+        if u in st.get('unit_versions', {}):return u+'/'+st['unit_versions'][u]
         if u not in targets:return k
         stage=eq.get(u,{}).get(p,'new')
         return k+'/'+stage+('/top' if u in top and p=='account' else '')
@@ -71,6 +72,12 @@ def install(model, path, preload):
         bank=json.loads(archive.read('l1_projection.json'))
         with np.load(BytesIO(archive.read('rank82.npz')),allow_pickle=False) as data:
             heads={h:tuple(data[h+str(i)]for i in range(5))for h in sorted(set(n[0]for n in data.files))}
+    from .unit_preload import cards
+    for u, rule in cards().items():
+        for key, row in rule["variants"].items():
+            profile, stage = key.split("@")[0].split("/")
+            flags = [1, rule["slot"], int(stage=="after"), int(profile=="npc"), int(key.endswith("+10"))]
+            bank[u+"/"+key] = project(row["panel"],row["card"],row["measured"],flags)
     pool=model.pool
     def evaluate(state,teams=None,*,eligible=None):
         p=pool(state,teams,eligible=eligible)
@@ -79,7 +86,7 @@ def install(model, path, preload):
             or p['win'][first]>=.90 or state.get('road_quests')):
             return p
         st=model.eligible_state(state,eligible)
-        focus={str(u)for u,k in st['roster'] if str(u) in targets}
+        focus={str(u)for u,k in st['roster'] if str(u) in targets or str(u) in st.get('unit_versions', {})}
         if not focus:return p
         raw=np.column_stack((p['score'],p['win'],p['seconds'],p['risk'],p['risk'].timeout))
         ix=shortlist(p['teams'],raw,p['picks'],focus)
@@ -95,3 +102,19 @@ def install(model, path, preload):
         result['score'][ix]=score
         return result
     model.pool=evaluate
+
+
+def project(panel, card, measured, flags):
+    """Use the same column order as the V8.2 training pipeline."""
+    row = panel["account"][0]
+    out = [row[i] or 0 for i in (0,1,3,4,5,10,11,12,13,14,15,19)]
+    windows = card["windows"]
+    for layout in ("single", "three_independent", "three_parts", "three_parts_and_one", "solo_zero"):
+        out.append(sum(x or 0 for x in windows.get(layout, {}).get("values") or []))
+    single = windows.get("single", {}).get("values") or []
+    out.extend(sum(v or 0 for v in single[:i]) for i in (1,3))
+    for name in ("p-break","m-break","charge-tp","heal-hp","shield-hp","p-attack-up",
+                 "m-attack-up","speed-pct","control-frames"):
+        out.append(sum(e["base"] or 0 for e in card["effects"] if e["metric"] == name))
+    out.extend(measured[i] or 0 for i in (0,12,17,36,64,80,96,116))
+    return out + flags

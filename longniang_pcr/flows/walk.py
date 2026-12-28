@@ -54,6 +54,7 @@ from .. import ocr
 from .. import recruit as RC
 from .. import relics as RL
 from .. import recruit_account
+from .. import recruit_horizon
 from .. import relic_combat
 from .. import shopplan
 from ..economy import last_shop_history, road_income, shop_forecast, victory_gold
@@ -1324,6 +1325,10 @@ class Walk:
         excluded = sorted(set(names) - set(opening.names.values()))
         panels = opening.state.get("l1_state", {}).get("panel_sources", {})
         missing = panels.get("unavailable", [])
+        versions = opening.state.get("l1_state", {}).get("unit_versions", {})
+        if versions:
+            self._report_inputs("国服预载按扫描和版本选档，使用模拟估算",
+                                [opening.names[u] for u in versions if u in opening.names])
         if reason := opening.state.get("l1_unavailable"):
             self.r.log.say(f"      L1/L2 无法配队。{reason}。")
         if details := opening.state.get("l1_state", {}).get("panel_sources", {}).get("incompatible"):
@@ -1392,6 +1397,8 @@ class Walk:
                              - journey_combined.journey_mark.MARK_RESERVE)
             future = policy.nominate_reward(state) if state is not None else None
             saved = self._combined_reward_job = key, future, time.monotonic() + REWARD_DECISION_TIMEOUT
+            self._recruit_snapshot = (key, state, saved[2]) if decision == "recruit" else None
+            self._reviewed_recruit = None
         _, future, deadline = saved
         if future is None:
             return False, None
@@ -1425,6 +1432,20 @@ class Walk:
             self.r.log.event("combined_reward_skip", decision=decision, reason=str(exc))
             self.r.log.say(f"      L1/L2 奖励提名不可用。{exc}。")
             return False, None
+
+    def _resolve_recruit(self, names, offers, preferred, proposal):
+        # 同一画面重试点击时沿用已锁定的选择，不重复扩池或因超时换人。
+        snapshot = getattr(self, "_recruit_snapshot", None)
+        if snapshot is None or snapshot[0] != proposal[1].get("opening"):
+            return journey_inputs.resolve_recruit(self, names, offers, preferred, proposal)
+        key, state, deadline = snapshot
+        cached = getattr(self, "_reviewed_recruit", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        result = journey_inputs.resolve_recruit(self, names, offers, preferred, proposal)
+        result = recruit_horizon.refine(self, names, state, result, deadline=deadline)
+        self._reviewed_recruit = key, result
+        return result
 
     def _say_reward_pick(self, decision, options, pick, details=None, *, model_pick=None):
         details = details or {}
@@ -1462,6 +1483,14 @@ class Walk:
                 line += f"复评 {len(future['probes'])} 个后续场景，用时 {future['ms']/1000:.1f} 秒。"
             elif future["status"] == "budget":
                 line += "后续扩池估值已到时，保留开局与首领复评。"
+        if decision == "recruit" and (horizon := details.get("recruit_horizon_review")):
+            if horizon.get("skip") == "timeout":
+                line += "长期复评到时，沿用已有判断。"
+            elif horizon.get("skip") == "unavailable":
+                line += "长期复评不可用，沿用已有判断。"
+            elif details.get("recruit_review", {}).get("reason") == "long_term":
+                source = "长期复评改选" if not same else "长期复评保留模型提名"
+                line += f"比较未来队友和首领接力，用时 {horizon['ms']/1000:.1f} 秒。"
         self.r.log.say(line + f"最终选择 {shown(pick)}（{source}）。")
         return source
 
@@ -4223,6 +4252,7 @@ class Walk:
                          wave=opening.state.get("wave"), enemy_count=getattr(self, "road_enemy_count", None)
                          if self.battle_kind == "normal" else None,
                          alpha_snapshot_id=opening.state.get("alpha_snapshot_id"),
+                         unit_versions=opening.state.get("l1_state", {}).get("unit_versions"),
                          team=requested, opening=key, attempt=self.attempt,
                          source=picked.get("source"), judge=picked.get("judge"),
                          proposal_errors=picked.get("errors"), l1_win=picked.get("win"), l1_seconds=picked.get("seconds"),
@@ -5120,6 +5150,7 @@ class Walk:
         members = mods.get("verified_relics", {}).get("members")
         if (opening.state.get("partial_inputs") and not mods.get("offline_partial_roster")
                 and "offline_relics" not in mods and type(members) is int and members == opening.state.get("owned_count")
+                and not opening.state.get("l1_state", {}).get("unit_versions")
                 and len(opening.names) == len(names) < members
                 and opening.state.get("l1_state", {}).get("panel_sources", {}).get("growth") != "reference"):
             return replace(opening, state=dict(opening.state, partial_inputs=False))
@@ -5127,6 +5158,8 @@ class Walk:
 
     def _partial_review_reason(self, mods, opening):
         missing = []
+        if opening.state.get("l1_state", {}).get("unit_versions"):
+            missing.append("预载画像超出本地 MZQ 版本")
         if "offline_relics" in mods:
             hud = journey_inputs.reward_hud(self)
             missing.append("金币未读到" if hud.get("coins") is None else "遗物未核对")
@@ -6157,14 +6190,17 @@ class Walk:
         r = self.r
         btns = r.book.find_all(s.img, "btn_choose")
         role_reward = what == "角色加入奖励"
-        if len(btns) != 3 or any(abs(x + w / 2 - (271 + 370 * i)) > 90
-                                 for i, (_, (x, y, w, h)) in enumerate(btns)):
+        # 按钮随卡片分别滑入。列正确时，星级和名称仍可能不在识别区内。
+        centers = [y + h / 2 for _, (_, y, _, h) in btns]
+        if (len(btns) != 3 or max(centers) - min(centers) > 3
+                or any(abs(x + w / 2 - (271 + 370 * i)) > 90
+                       for i, (_, (x, y, w, h)) in enumerate(btns))):
             self.choice_wait += 1
             if self.choice_wait <= 6:
                 r.pause(0.5 * self.patience)
             else:
                 self.choice_wait = 0
-                r.hand_over(s, f"「{what}」的三个选择按钮没读齐，请选择这次奖励")
+                r.hand_over(s, f"「{what}」的三个选择按钮没读齐或未对齐，请选择这次奖励")
                 r.wait_leave(s.page, 15.0)
             return
         if role_reward:
@@ -6218,7 +6254,7 @@ class Walk:
                 model_pick = result[0] if result else None
                 source = "combined" if result else "journey"
                 if result is not None:
-                    result = journey_inputs.resolve_recruit(self, names, offers, preferred, result)
+                    result = self._resolve_recruit(names, offers, preferred, result)
                 elif complete:
                     journey = journey_inputs.value(self, offers)
                     result = journey_inputs.pick_recruit(self, journey, names, offers, preferred) if journey else None
@@ -6230,13 +6266,15 @@ class Walk:
                     reason = "预计行程收益最高"
                     if review := details.get("recruit_review"):
                         reason = {"l1l2_hard_clear": "复评优先提升极难与首领胜率",
+                                  "long_term": "复评综合关键战、未来队友和首领接力后改选",
+                                  "fielded_close": "胜率接近，优先能在极难或首领战出场的角色",
                                   "l1l2_normal_speed": "复评优先加快普通战斗用时",
                                   "journey": "后续行程复评收益最高",
                                   "owned": "复评持平，优先自有角色",
                                   "model_priority": "复评持平，沿用模型提名",
                                   "mark_thinning": "复评持平，优先压缩后续属性印记池",
                                   "fallback": "复评持平，从剩余候选中选取",
-                                  "card_order": "复评持平，使用原有顺序"}[review["reason"]]
+                                  "card_order": "复评持平，使用原有顺序"}.get(review["reason"], reason)
                         if review["reason"] == "journey":
                             source = "journey_review"
                 else:
@@ -6477,6 +6515,11 @@ class Walk:
                 relic_options = [(CD.SERIES_CN[series], stars) for series, stars in opts]
                 recognition = []
                 ids = RL.reward_ids(s.img, relic_options, diagnostics=recognition)
+                for i, read in enumerate(recognition):
+                    if read.get("reason") == "corrected_stars":
+                        opts[i] = (opts[i][0], read["stars"])
+                        relic_options[i] = (read["series"], read["stars"])
+                        r.log.event("relic_stars_corrected", area=self.area, col=self.col, card=read)
                 levels = dict(self.series)
                 if self.relics.book is not None:
                     book = self.relics.book
@@ -6548,7 +6591,9 @@ class Walk:
 
     @staticmethod
     def _relic_reward_options(options, ids):
-        return [dict(id=rid, name=RL.catalog()["items"].get(rid, {}).get("name"), series=series, stars=stars)
+        items = RL.catalog()["items"]
+        return [dict(id=rid, name=items.get(rid, {}).get("name"), series=series,
+                     stars=items.get(rid, {}).get("stars", stars))
                 for (series, stars), rid in zip(options, ids, strict=True)]
 
     def _relic_or_mark_options(self, seen):
@@ -6689,21 +6734,27 @@ class Walk:
 
     @staticmethod
     def _remaining_shelf(sh, pend):
-        """普通店两排同屏。只记剩余商品及数量，不复用旧坐标或购买状态。"""
+        """核对底部两排。三排店仅在购买底部商品时保留未受重排影响的首排。"""
         catalog = sh.get("catalog")
-        if (not sh.get("scanned") or not catalog or len(catalog) != 2 or pend.get("left") is None
+        if (not sh.get("scanned") or not catalog or len(catalog) not in (2, 3) or pend.get("left") is None
                 or any(len(row) != SH.COLS for row in catalog)):
             return None
-        remaining = Counter(tuple(item[:5]) for row in catalog for item in row if item[5] != "sold")
+        remaining = Counter(tuple(item[:5]) for row in catalog[-2:] for item in row if item[5] != "sold")
         bought = tuple(pend["item"][:5])
         if not remaining[bought]:
             return None
         remaining[bought] -= 1
-        return pend["left"], +remaining
+        hidden = []
+        if len(catalog) == 3:
+            if any(item[5] not in ("buy", "poor") or item[4] is None or tuple(item[:5]) == bought
+                   for item in catalog[0]):
+                return None
+            hidden = [[*item[:5], "poor" if item[4] > pend["left"] else item[5]] for item in catalog[0]]
+        return pend["left"], +remaining, hidden
 
     @staticmethod
     def _same_full_shelf(expected, view, items):
-        balance, remaining = expected
+        balance, remaining, _ = expected
         if (view.coins != balance or len(view.rows) != 2 or abs(view.rows[-1] - SH.ROW_BOTTOM) > 4
                 or len(items) != 2 * SH.COLS or not any(item[5] == "sold" for item in items)):
             return False
@@ -6830,7 +6881,8 @@ class Walk:
             self._on_bought(next_screen)
             return
         again = SH.read_shop(r.book, next_screen.img)
-        steady = again.coins == view.coins and again.rows == view.rows and [it.as_list() for it in again.items] == items
+        steady = (again.coins == view.coins and again.rows == view.rows and again.refresh == view.refresh
+                  and [it.as_list() for it in again.items] == items)
         if not steady or not view.rows or any(it.state == "unknown" or (it.state != "sold" and it.price is None) for it in view.items):
             sh["blur"] += 1                          # 还在动 / 商品还没显示全 / 有东西挡着：等一下再看
             if sh["blur"] <= 6:
@@ -6846,8 +6898,9 @@ class Walk:
             sh["coins"] = view.coins
         at_top = len(view.rows) == 1 and abs(view.rows[0] - SH.ROW_TOP) <= 4
         expected = sh.pop("expected_shelf", None)
-        if expected is not None and again.coins == view.coins and self._same_full_shelf(expected, view, items):
-            # 两次识别一致，直接用当前画面重建两排，沿用原有规划和金额确认。
+        reused = expected is not None and self._same_full_shelf(expected, view, items)
+        if reused:
+            # 先从新画面重建底部两排，合并完成后再补首排，避免被当作重叠排。
             sh["need_top"] = False
             r.log.event("shop_scan_reused", area=self.area, coins=view.coins)
         if sh["need_top"]:
@@ -6875,6 +6928,8 @@ class Walk:
         catalog = sh["catalog"]
         if catalog is not None and not sh["scanned"] and items:
             self._merge_shop_rows(catalog, view, items, previous_rows)
+            if reused and expected[2]:
+                catalog.insert(0, expected[2])
         full_items = [item for row in catalog or [] for item in row]
         seen_f = shopplan.price_factor(full_items or items)
         factor = seen_f if seen_f != 1.0 or self.shop_factor is None else self.shop_factor

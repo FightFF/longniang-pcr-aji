@@ -145,10 +145,21 @@ def reward_ids(img, options, *, diagnostics=None):
                     focused = ocr.read_items(ocr.on_canvas(screen[effect_y:points_y + 128, x:x + 320], 21))
                     effects.extend(word for word, _, confidence in focused if confidence >= .70)
                     key, reason = _fuzzy_card(names, "".join(effects), candidates)
+        observed_stars = stars
+        if key is None and not candidates and delta is not None:
+            # 星级与点数冲突。仅接受单独名称行的精确匹配，拒绝两次读数互相矛盾。
+            labels = {normalized_name(word) for word, _, confidence in (*rows, *narrow) if confidence >= .90}
+            matches = identify(" ".join(word for word, _, score in (*rows, *narrow) if score >= .65))
+            if len(matches) == 1:
+                uid = matches[0]
+                item = data[uid]
+                if (normalized_name(item["name"]) in labels and item["stars"] != stars
+                        and (item["series"], item["points"]) == (series, delta)):
+                    key, stars, reason = uid, item["stars"], "corrected_stars"
         ids.append(key)
         if diagnostics is not None:
             diagnostics.append(dict(slot=i+1, series=series, stars=stars, delta=delta, current=current, id=key,
-                                    candidates=list(candidates), reason=reason,
+                                    candidates=list(candidates), reason=reason, observed_stars=observed_stars,
                                     card_ocr=[(word, confidence) for word, _, confidence in rows],
                                     name_ocr=[(word, float(confidence)) for word, _, confidence in narrow],
                                     effect_ocr=[(word, float(confidence)) for word, _, confidence in focused]))

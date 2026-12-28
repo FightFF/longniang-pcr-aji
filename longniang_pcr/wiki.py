@@ -267,7 +267,22 @@ def builtin_units(table: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 def attach(book: CH.CharBook, learned_dir: Path) -> int:
     """把以前从资料站读来的名单和属性交给头像库。返回名单里有多少个角色。"""
-    chars = load_index(Path(learned_dir) / "wiki.json")["chars"]
+    directory = Path(learned_dir)
+    index = load_index(directory / "wiki.json")
+    updates = load_index(directory / "unit-cn.json")["chars"]
+    chars = {**index["chars"], **updates}
+    params = index.get("params")
+    if updates and params:
+        for name, row in updates.items():
+            fps = []
+            for uid in row.get("icons", {}):
+                icon = read_icon(icon_file(directory / "icons", uid))
+                if icon is not None:
+                    fp = icon_fp(icon, params["s"], params["dx"], params["dy"])
+                    if fp is not None:
+                        fps.append(fp)
+            if fps:
+                book.set_wiki(name, fps)
     book.wiki_upgrades = {name: entry["up"] for name, entry in chars.items()
                           if isinstance(entry.get("up"), dict)}
     book.ids.update({name: entry["id"] for name, entry in chars.items() if type(entry.get("id")) is int})

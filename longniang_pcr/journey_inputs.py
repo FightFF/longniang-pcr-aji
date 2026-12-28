@@ -4,7 +4,7 @@ from collections import Counter
 from itertools import combinations
 from math import comb
 
-from . import abilities, journey_policy as policy, recruit, relics, score, strategy
+from . import unit_preload, abilities, journey_policy as policy, recruit, relics, score, strategy
 
 OPENING_CANDIDATE_CAP = 48
 OPENING_BOSS_CAP = 20
@@ -588,7 +588,7 @@ def _fielded_l1l2_review(flow, names, candidates, rows, details, encounters):
     kinds = {"1": "normal", "2": "extreme", "3": "boss"}
     fielded = {}
     for i, battles in by_quest.items():
-        uid = str(unit_id(names[i]))
+        uid = str(unit_preload.resolve(flow.advisor.inputs, names[i], unit_preload.releases()))
         fielded[i] = set()
         for quest, battle in battles.items():
             if quest not in quest_context and len(quest) == 9 and quest.startswith("770"):
@@ -657,7 +657,7 @@ def review_recruit(flow, names, offers, preferred, result, *, forecast=None, enc
         unit_id = getattr(getattr(getattr(flow, "advisor", None), "inputs", None), "unit_id", None)
         if not callable(unit_id):
             return result
-        uid = str(unit_id(names[pick]))
+        uid = str(unit_preload.resolve(flow.advisor.inputs, names[pick], unit_preload.releases()))
         if any(str(unit) == uid for battle in top["battles"] for unit, _ in battle["team"]):
             return result
         # A roster-dependent search can discover an existing team and credit it to a benched recruit.
@@ -831,7 +831,7 @@ def reward(flow, decision, options, *, fallback=None, pools=None, preferred=()):
             if plan and not plan.get("skip"):
                 plan.update(original_count=original_count,boss_cap=OPENING_BOSS_CAP,
                             matches=[(r['option'],r['boss_matches']) for r in fit['decisions']], roles=roles,
-                            by_slot=[str(flow.advisor.inputs.unit_id(n)) for n in options])
+                            by_slot=[str(unit_preload.resolve(flow.advisor.inputs, n, unit_preload.releases())) for n in options])
                 state = dict(expand, opening_plan=plan)
             else:
                 state["opening_plan"] = plan

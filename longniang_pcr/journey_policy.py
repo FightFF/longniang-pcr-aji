@@ -88,11 +88,13 @@ class Bag:
             width = tier - start
             old = min(width, max(0, before - start)) / width
             new = min(width, max(0, after - start)) / width
-            gain = RELIC_SET_POINT_VALUE * weight * (new ** 2 - old ** 2)
+            value = RELIC_SET_POINT_VALUE * weight
             if before < tier <= after:
-                unlocked += gain
+                # The whole effect starts now, even when only one point was missing.
+                # Both scoring paths subtract the modeled gain before topping up.
+                unlocked += value
             else:
-                progress += gain
+                progress += value * (new ** 2 - old ** 2)
         return progress, unlocked
 
 
@@ -128,6 +130,38 @@ def tier_outlook(bag, after, series, encounters, has_shop):
 
 def relic_unlock_shortfall(unlock_value, battle_gain):
     return max(0., unlock_value - max(0., battle_gain))
+
+
+def prefer_higher_relic(offers, pick):
+    """Upgrade only the winning effect. Never infer a family from series alone."""
+    catalog = relics.catalog()["items"]
+    def variant(row):
+        key = str(row.get("id"))
+        meta = catalog.get(key)
+        if not meta or not 10000 < int(key) < 40000 or meta["series"] != row.get("series"):
+            return None
+        return (meta["series"], int(key) % 10000), meta["stars"]
+
+    original = next(row for row in offers if row["option"] == pick)
+    selected = variant(original)
+    if not selected:
+        return pick
+    family, stars = selected
+    best = pick
+    for row in offers:
+        candidate = variant(row)
+        if not candidate or candidate[0] != family or candidate[1] <= stars:
+            continue
+        # Speed and TP can shift UB timing. Preserve a clear advantage if observed.
+        if family[0] == "加速":
+            def wins(offer):
+                return {b["quest"]: b["win"] for b in offer.get("route_battles", ())
+                        if b["kind"] in ("extreme", "boss")}
+            old, new = wins(original), wins(row)
+            if any(new.get(q, -1.) < w - RELIC_CLEAR_WINDOW for q, w in old.items()):
+                continue
+        stars, best = candidate[1], row["option"]
+    return best
 
 
 def rank_relic_offers(offers, fallback):
@@ -211,7 +245,11 @@ def rank_relic_offers(offers, fallback):
         ]
         fastest = min(offer["tie_seconds"] for offer in contenders)
         contenders = [offer for offer in contenders if offer["tie_seconds"] - fastest <= RELIC_CLOSE_SECONDS]
-    return max(contenders, key=value_rank)["option"]
+    pick = max(contenders, key=value_rank)["option"]
+    upgraded = prefer_higher_relic(offers, pick)
+    if upgraded != pick:
+        next(row for row in offers if row["option"] == upgraded)["higher_star_over"] = pick
+    return upgraded
 
 
 def horizon(area, col, plan, area_map, bosses, extreme_route):

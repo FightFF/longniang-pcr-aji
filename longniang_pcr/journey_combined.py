@@ -19,7 +19,7 @@ from zipimport import zipimporter
 
 import numpy as np
 
-from . import alpha_combat, journey_features, journey_mark
+from . import alpha_combat, journey_features, journey_mark, unit_preload
 
 from .mzq_inputs import MZQInputError, _read, player_observations_missing
 from .paths import PROJECT_ROOT
@@ -398,6 +398,8 @@ class CombinedPolicy:
         if "alpha_snapshot_id" in inputs:
             evidence = dict(evidence, alpha_snapshot_id=inputs["alpha_snapshot_id"],
                             partial_inputs=bool(inputs.get("partial_inputs")))
+        if inputs.get("unit_versions"):
+            evidence = dict(evidence, unit_versions=inputs["unit_versions"])
         if inputs.get("excluded_characters") or inputs.get("excluded_options"):
             evidence = dict(evidence, excluded_characters=inputs["excluded_characters"],
                             excluded_options=inputs["excluded_options"])
@@ -434,7 +436,7 @@ class CombinedPolicy:
                 growth = (str(path), stat.st_mtime_ns, stat.st_size)
             except OSError:
                 growth = None
-        return fingerprint((panels, growth))
+        return fingerprint((panels, growth, unit_preload.revision()))
 
     def road_tasks(self, area, count, levels):
         observed = Counter(levels)
@@ -511,14 +513,15 @@ class CombinedPolicy:
                     raise Unavailable("任务与难度 5 的战场索引不符")
             bag = inputs._relics(mods.get("offline_relics", mods.get("verified_relics")))
             ids, ambiguous = {}, set()
+            live = unit_preload.releases()
             for name in names:
                 try:
-                    uid = inputs.unit_id(name)
+                    uid = unit_preload.resolve(inputs, name, live)
                 except MZQInputError:
                     continue
                 if name in borrowed and int(uid) in (112401,112501,112601):
                     raise Unavailable(f"{uid} has no CN loan template")
-                if not journey_features.version_open(uid):
+                if str(uid) not in live and not journey_features.version_open(uid):
                     continue
                 if uid in ids:
                     ambiguous.add(uid)
@@ -544,11 +547,11 @@ class CombinedPolicy:
         if roster_partial or "offline_relics" in mods:
             state["partial_inputs"] = True
         try:
-            state["l1_state"] = self._l1_opening(advisor, list(ids.values()), borrowed, mods, ids)
+            state["l1_state"] = self._l1_opening(advisor, list(ids.values()), borrowed, mods, ids, live)
             profiles = state["l1_state"]["panel_sources"]
             if len(state["l1_state"]["roster"]) < required:
                 raise Unavailable(f"兼容练度不足 {required} 人，已排除 " + "、".join(profiles["unavailable"]))
-            if profiles.get("growth") == "reference":
+            if state["l1_state"].get("unit_versions") or profiles.get("growth") == "reference":
                 state["partial_inputs"] = True
         except (MZQInputError, Unavailable, KeyError) as exc:
             state["l1_unavailable"] = str(exc)
@@ -557,7 +560,7 @@ class CombinedPolicy:
             road_choice.capture(state, mods, ids, area)
         return Opening(state, {str(uid): name for uid, name in ids.items()}, mods, stage)
 
-    def _l1_opening(self, advisor, names, borrowed, mods, ids):
+    def _l1_opening(self, advisor, names, borrowed, mods, ids, live=None):
         inputs = advisor.inputs
         try:
             growth = _read(advisor.account_growth, "account_growth") if advisor.account_growth is not None else {}
@@ -565,12 +568,17 @@ class CombinedPolicy:
         except MZQInputError:
             growth = None
         sources = {}
+        live = unit_preload.releases() if live is None else live
+        pending = {name for uid,name in ids.items() if str(uid) in live}
+        evidence = unit_preload.observations(advisor, mods, pending) if pending else {}
+        versions = {}
+        names = [name for name in names if name not in pending or inputs.knows(name)]
 
         def panels(team):
             return inputs.player_panels(team, mods, advisor.portraits, sources, player_cache=advisor._player_cache)
 
         try:
-            rows = {player["unitId"]: player for player in panels(names)}
+            rows = {player["unitId"]: player for player in panels(names)} if names else {}
         except MZQInputError:
             # One invalid scan should not erase the other characters' observed builds.
             rows = {}
@@ -587,6 +595,18 @@ class CombinedPolicy:
             name, player = ids[uid], rows.get(uid)
             loan = name in borrowed
             expected = "npc" if loan else "owned"
+            u = str(uid)
+            if u in live:
+                profile = "npc" if loan else "account"
+                key = unit_preload.select(u, profile, live[u], evidence[name])
+                if key:
+                    versions[u] = key
+                    roster.append((u, profile))
+                    continue
+                if not unit_preload.cards()[u]["slot"]:
+                    incompatible[name] = "缺少匹配的国服练度或借用确认"
+                    unmatched.append(name)
+                    continue
             if str(uid) in self._preload["cards"]:
                 from . import preload_single
                 profile = "npc" if loan else "account"
@@ -624,6 +644,8 @@ class CombinedPolicy:
             else:
                 unmatched.append(name)
         state = dict(roster=roster, growth="account", equipped=equipped, exceeded=exceeded)
+        if versions:
+            state["unit_versions"] = versions
         if observed:
             state["training_observed"] = observed
         if growth is not None:
@@ -770,26 +792,34 @@ class CombinedPolicy:
                 return self._worker.submit(self._relay_retry, opening.state, team_count, tried)
         return self._worker.submit(self._nominate, opening.state, relay_count=team_count)
 
-    def reward_labels(self, advisor, owns, names):
+    def reward_labels(self, advisor, owns, names, *, mods=None, versions=None):
         if advisor is None:
             raise Unavailable("账号成长资料尚未载入")
         inputs = advisor.inputs
         labels, excluded = {}, {}
+        live = unit_preload.releases()
+        evidence = unit_preload.observations(advisor, mods or {}, names) if live else {}
         for name in sorted(names):
             try:
-                uid = str(inputs.unit_id(name))
+                uid = str(unit_preload.resolve(inputs, name, live))
             except MZQInputError:
                 excluded[name] = "角色版本无法唯一映射"
                 continue
             owned = owns(name)
             label = "account" if owned else "npc"
-            if not journey_features.version_open(uid):
+            if uid not in live and not journey_features.version_open(uid):
                 excluded[name] = "国服尚未确认实装或未到开放时间"
             elif owned is None:
                 excluded[name] = "持有状态未确认"
             elif not owned and int(uid) in (112401,112501,112601):
                 excluded[name] = "国服没有该借用模板"
-            elif uid in ("136301","136401"):
+            elif uid in live and (key := unit_preload.select(uid, label, live[uid], evidence[name])):
+                labels[name] = (uid, label)
+                if versions is not None:
+                    versions[uid] = key
+            elif uid in live and not unit_preload.cards()[uid]["slot"]:
+                excluded[name] = "缺少匹配的国服练度或借用确认"
+            elif uid in self._preload["cards"] and not self._preload["cards"][uid]["slot"]:
                 labels[name] = (uid,label)
             elif label not in self.reference["players"].get(uid, {}).values():
                 excluded[name] = "缺少 L1 参考面板"
@@ -801,7 +831,8 @@ class CombinedPolicy:
 
     def capture_reward(self, advisor, owns, mods, decision, options, baseline, base, preferred, bag, encounters):
         names = set(base) | {name for _, variants in options for roster in variants for name in roster}
-        labels, excluded = self.reward_labels(advisor, owns, names)
+        versions = {}
+        labels, excluded = self.reward_labels(advisor, owns, names, mods=mods, versions=versions)
         inputs = advisor.inputs
         base_ids = [labels[name][0] for name in base if name in labels]
         # A missing bench member can be omitted from every option consistently.
@@ -831,6 +862,8 @@ class CombinedPolicy:
                      preferred=[labels[name][0] for name in preferred if name in labels],
                      base_ids=base_ids, encounters=encounters, options=choices,
                      excluded_characters=excluded, excluded_options=excluded_options)
+        if versions:
+            state["unit_versions"] = versions
         if ((base and not base_ids) or not choices
                 or (decision in ("mark", "role_mark") and excluded_options)):
             return dict(state, l1_unavailable="局部排除后没有足够的已核对名单或奖励变体")

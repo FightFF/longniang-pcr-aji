@@ -4,7 +4,7 @@ from math import isfinite
 from random import Random
 from time import monotonic
 
-from . import journey_training, relics, journey_policy, alpha, abilities
+from . import unit_preload, journey_training, relics, journey_policy, alpha, abilities
 
 
 def snapshot(flow, options, state, encounters, boss_bonus):
@@ -22,7 +22,8 @@ def snapshot(flow, options, state, encounters, boss_bonus):
         return dict(skip="uncertain_start")
     policy = flow.combined_policy
     # Deterministic hypothetical draws, separate from any saved or future route.
-    visible = {str(flow.advisor.inputs.unit_id(name)) for name in options}
+    live = unit_preload.releases()
+    visible = {str(unit_preload.resolve(flow.advisor.inputs, name, live)) for name in options}
     if len(visible) != len(options):
         return None
     book = flow.chars
@@ -56,7 +57,7 @@ def snapshot(flow, options, state, encounters, boss_bonus):
         ids=ordered.copy()
         rng.shuffle(ids)
         names=list(options)+[by_id[u] for u in ids[:64-len(options)]]
-        index={flow.advisor.inputs.unit_id(n):n for n in names}
+        index={unit_preload.resolve(flow.advisor.inputs, n, live):n for n in names}
         borrowed={n for n in names if book.owns(n)is False}
         worlds.append((rng.getstate(), ids, names, borrowed, flow._mods(names,roster=names), index))
     return dict(worlds=worlds, advisor=advisor, labels=labels, by_id=by_id,
@@ -77,7 +78,7 @@ def build(policy, plan, check):
     mapped, visible_tiles, probes1 = plan["mapped"], plan["visible_tiles"], plan["probes1"]
     gold, factor = plan["gold"], plan["factor"]
     paths, traces, powers, profiles = [], [], {}, {}
-    panels=dict(equipped={},exceeded=[],training_observed={})
+    panels=dict(equipped={},exceeded=[],training_observed={},unit_versions={})
     for world, (rng_state, ids, names, borrowed, mods, index) in enumerate(plan["worlds"]):
         check()
         rng = Random(0)
@@ -89,7 +90,7 @@ def build(policy, plan, check):
             if u in profiles and profiles[u]!=p:
                 return None
             profiles[u]=p
-        for field in ("equipped","training_observed"):
+        for field in ("equipped","training_observed","unit_versions"):
             panels[field].update(panel.get(field,{}))
         panels["exceeded"]=sorted(set(panels["exceeded"])|set(panel.get("exceeded",())))
         valid=dict(panel["roster"])
@@ -181,7 +182,7 @@ def build(policy, plan, check):
                                 multi=guide.get("targets")=="multi" or guide.get("need_hit")=="aoe"))
     return dict(paths=paths, traces=traces, profiles=profiles, threats=threats,mapped=mapped,
                 gold=gold, gold_source=plan["gold_source"],
-                panels={k:panels[k] for k in ("equipped","exceeded","training_observed") if k in panels})
+                panels={k:panels[k] for k in ("equipped","exceeded","training_observed","unit_versions") if k in panels})
 
 
 def early_gold(flow, expected, known, original):

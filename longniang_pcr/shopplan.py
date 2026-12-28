@@ -362,7 +362,11 @@ class Planner:
                               f"{reason}这批买 {what}（{points} 分），剩 {left:,} 金币，{then}")
         if refresh:
             return ShopChoice("refresh", value=value, why=f"花 {fee} 金币刷新，期望多得 {value - leave[coins]:.1f} 分")
-        return ShopChoice("leave", value=value, why=f"按期望离店，剩 {coins:,} 金币")
+        why = f"按期望离店，剩 {coins:,} 金币"
+        if refreshed is not None and coins >= fee:
+            loss = float(leave[coins] - refreshed[coins - fee])
+            why += f"（花 {fee} 金币刷新预计少得 {loss:.1f} 分）" if loss >= 0.05 else "（刷新无额外预期收益）"
+        return ShopChoice("leave", value=value, why=why)
 
 
 def choose_shop_plan(items: Sequence[Sequence], coins: int | None, can_refresh: bool, refreshes_done: int = 0,

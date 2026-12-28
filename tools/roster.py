@@ -57,6 +57,9 @@ def main() -> int:
         chars = CH.CharBook()
         chars.path = book_path()
     else:
+        if not args.list:
+            from longniang_pcr import unit_preload
+            unit_preload.sync_cn(log.say, lambda: None)
         chars = CH.CharBook(book_path(), CH.load_table(paths.PROJECT_ROOT / "data"))
         wiki.attach(chars, book_path().parent)
     if args.list:

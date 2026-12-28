@@ -73,6 +73,9 @@ def scaled(actor, terms, delta):
 
 
 def prepare(model, state):
+    # An earlier job may have used a different skill/equipment profile.
+    if hasattr(model, "activate_versions"):
+        model.activate_versions(state)
     growth = model.growth
     current = growth.encode(state["account_growth"]) if "account_growth" in state else growth.anchors[state["growth"]]
     projected = {}
