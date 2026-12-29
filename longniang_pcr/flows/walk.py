@@ -39,6 +39,7 @@ from dataclasses import replace
 from enum import Enum, auto
 from inspect import signature
 from itertools import combinations, islice, permutations
+from math import comb
 from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
@@ -50,7 +51,8 @@ from ..plan import KIND_NAMES, AreaMap, Plan, locate, make_plan, pick_visible_ti
 from .. import advisor as AD
 from .. import chars as CH
 from .. import damage as DM
-from .. import ocr
+from .. import ocr, ui_goal
+from ..ui_goal import GoalKind, TaskGoal
 from .. import recruit as RC
 from .. import relics as RL
 from .. import recruit_account
@@ -63,7 +65,7 @@ from .. import strategy as ST
 from .. import joint_boss
 from .. import abilities as AB
 from ..tag_learning import Scope, TagLearning
-from ..runner import Halt, NBox, PageStall, Runner, Seen
+from ..runner import Halt, NBox, PageStall, Runner, Seen, refund_layout
 from ..mzq_inputs import MZQInputError, player_observations_missing
 from ..score import TARGET, score_if_cleared
 from ..vision import cards as CD
@@ -153,6 +155,14 @@ class Hold(Exception):
 
 class Relap(Exception):
     """换日 / 掉线以后走回迷宫，发现原来那一局已经不在了：外面从头再开一局（游戏这时停在公会选择页）。"""
+
+
+class LineupBlocked(Halt):
+    """已用尽本场编队恢复机会。只有多局模式可转为退票补打。"""
+
+    def __init__(self, reason, page):
+        super().__init__(reason)
+        self.page = page
 
 
 class NoMZQWin(Exception):
@@ -328,7 +338,7 @@ class Walk:
                  resume: bool = False, tag_learning: TagLearning | None = None,
                  combined_policy: journey_combined.CombinedPolicy | None = None, estimate: bool = True,
                  combined_rewards_required: bool = False, capture_battle_hud: bool = False,
-                 can_restart: Callable[[], bool] | None = None):
+                 can_restart: Callable[[], bool] | None = None, batch_restart: bool = False):
         self.r = runner
         self.capture_battle_hud = capture_battle_hud
         if getattr(runner, "book", None) is not None:
@@ -377,6 +387,7 @@ class Walk:
         self.afk = getattr(runner, "recovery", None)
         self.rejoin = False                          # 从游戏外面走回来的路上（回到一局里面的页面就清掉）
         self.rejoin_taps = 0
+        self._daychange_reverify_retreat = False
         self.pass_unsure = bool(adopt)               # 换过日 / 中途接手：出发前后的通行证数字没法比，就不比了
         # 真机伤害（2026-11-24 用户定的：测试的时候每场打完看一下输出，输出角色谁伤害高就调高比重）。没给 = 不看
         self.dmg = damage
@@ -570,7 +581,11 @@ class Walk:
         self._stall_resume = None
         self._stall_home_page = None
         self._stall_retreat = None
+        self._refund_pending = False
+        self._enemy_retry_key = None
         self._can_restart = can_restart
+        self.batch_restart = batch_restart
+        self._lineup_retreat = None
         self._resume_battle = False
         self._moving = None
         self._map_counts = {}
@@ -786,10 +801,114 @@ class Walk:
                         clearing=list(self.retry_clear_tabs))
             if self.joint_boss_scan is not None:
                 self._joint_boss_fallback("boss_tab_unread")
+            elif self.batch_restart:
+                raise PageStall("连续无法识别首领编队的当前页签")
             else:
                 raise Halt("连续无法识别首领编队的当前页签。请确认游戏停在首领编队页并手动选中「队伍1」，再继续。")
         self.r.pause(self.beat)
         return 0
+
+    def _retry_enemy_task(self, s):
+        """任务匹配依赖准备页。每次战斗尝试只退回一次，最多读取两轮。"""
+        r = self.r
+        key = (self.area, len(self.moves), self.battles, self.attempt)
+        if (self.want_retreat or self.ended or self.fighting
+                or self.rejoin or self.pending is not None or self._moving or self.boss_ready_tabs
+                or s.page != "dlg_team" or self.battle_kind not in ("normal", "extreme", "boss")):
+            raise Halt("敌方关卡未匹配，无法安全重读，保留本局")
+        if self._enemy_retry_key == key:
+            if self.batch_restart:
+                raise LineupBlocked("重读后仍未匹配敌方关卡", "dlg_team")
+            raise Halt("敌方关卡未匹配，无法安全重读，保留本局")
+        self._enemy_retry_key = key
+        self._log_enemy_problem(0)
+        position = self._stall_position()
+        self._sync_hands(s.page)
+        if position != self._stall_position() or self._tap_wait(
+                s, BOX["team.cancel"], "敌方关卡未匹配，取消编队回准备页重读") != "tapped":
+            raise Halt("取消编队时画面变化，保留本局")
+        self.tb = self.road_preview = self.boss_preview = None
+        self.full_tabs = set()
+        if self.battle_kind == "boss":
+            self._prepare_boss_teams()
+        previous = None
+        for scan in (1, 2):
+            r.pause(0.5 * scan)
+            ready = r.observe()
+            self._sync_hands(ready.page)
+            if (ready.page != "battle_ready" or ready.res.busy or position != self._stall_position()
+                    or self.rejoin or self.want_retreat or (self.afk is not None and self.afk.recovering)):
+                raise Halt("重读敌方时未确认原战斗准备页，保留本局")
+            # 外层已经在取两帧，跳过首次读名的内层等待，确保日志和截图对应同一帧。
+            self.enemy_done, self.enemy_tries = False, 2
+            self.enemy = self.learning_enemy = self.enemy_stage = self.enemy_max_hp = None
+            self.tweak = self.weak = self.road_lineup = self.road_enemy_count = None
+            self.enemy_levels = ()
+            if not self._read_enemy(ready):
+                raise Halt("读取敌方期间页面变化，保留本局")
+            self._sync_hands(ready.page)
+            if position != self._stall_position():
+                raise Halt("重读敌方期间行程变化，保留本局")
+            stage = self._combined_stage(self.combined_policy)
+            # 只在原读数被拒绝后复核，禁止把两帧互相矛盾的字段拼成一个敌人。
+            current = (stage, self._learning_enemy(), tuple(self.enemy_levels), self.enemy_max_hp,
+                       self.road_enemy_count, self.arena_event)
+            evidence = self._learning_enemy() or self.enemy_levels or self.enemy_max_hp
+            confirmed = bool(evidence) and stage is not None and current == previous
+            r.log.event("enemy_task_retry", scan=scan, area=self.area, battle=self.battle_kind,
+                        enemy=self.enemy, levels=self.enemy_levels, maximum_hp=self.enemy_max_hp,
+                        count=self.road_enemy_count, stage=stage, confirmed=confirmed, arena=self.arena_event)
+            if confirmed:
+                r.log.say("      两次重读敌方关卡一致，重新编队。")
+                return
+            if stage is None or scan == 2:
+                self._log_enemy_problem(scan, unstable=stage is not None and current != previous)
+            previous = current
+            r.log.shot(ready.img, "enemy_task_missing", png=True)
+        raise LineupBlocked("两次重读仍未稳定确认敌方关卡，已保存敌阵截图", "battle_ready")
+
+    def _log_enemy_problem(self, scan, *, unstable=False):
+        """只在异常路径对照关卡表。相近项用于排查，绝不作为编队或撤退依据。"""
+        policy = self.combined_policy
+        name = self._learning_enemy()
+        count = self.road_enemy_count
+        levels, hp = Counter(self.enemy_levels), self.enemy_max_hp
+        arena = self.arena_event and self.battle_kind == "extreme"
+        candidates = []
+        if self.battle_kind in ("extreme", "boss") and isinstance(policy, journey_combined.CombinedPolicy):
+            db = self.advisor.inputs
+            waves = {db.stages[k]["wave"] for k in db.enemy_stages.get(name, ())}
+            for quest, row, expected, size, maximum in policy._hard_and_boss_tasks:
+                if not (policy._task_in_area(row, self.battle_kind, self.area) or arena and row[1] == "hard"):
+                    continue
+                conflicts = [label for label, mismatch in (
+                    ("名称", waves and row[0] not in waves), ("数量", count is not None and size != count),
+                    ("等级", not levels <= expected), ("生命", hp is not None and hp != maximum),
+                ) if mismatch]
+                candidates.append(dict(quest=quest, area=row[2], conflicts=conflicts, count=size,
+                                       levels=sorted(expected.elements()), maximum_hp=maximum))
+        candidates.sort(key=lambda c: (len(c["conflicts"]), "名称" in c["conflicts"], c["quest"]))
+        nearest = candidates[:3]
+        if unstable:
+            issue = "两帧结果不一致"
+        elif self._needs_cross_area_level():
+            issue = "缺等级，跨区无法确认"
+        elif count and levels and len(self.enemy_levels) != count and self.battle_kind == "boss" and not name:
+            issue = "敌方人数与等级条数不一致"
+        elif arena and not hp and count == 1:
+            issue = "缺最大生命，无法核对跨区敌人"
+        elif nearest and nearest[0]["conflicts"]:
+            issue = "与首个候选不符：" + "、".join(nearest[0]["conflicts"])
+        else:
+            issue = "关卡证据不足"
+        if arena:
+            issue = "斗技场·" + issue
+        self.r.log.event("enemy_task_conflict", scan=scan, area=self.area, battle=self.battle_kind,
+                         enemy=self.enemy, trusted_name=name, count=count, levels=self.enemy_levels,
+                         maximum_hp=hp, arena=arena, issue=issue, candidates=nearest)
+        if scan != 1:
+            ids = "、".join(str(c["quest"]) for c in nearest)
+            self.r.log.say(f"      {issue}" + (f"｜参考关卡 {ids}" if ids else ""))
 
     def _retry_model_scan(self, reason, *, relay, stalled=False):
         """重建本次编队，不消耗实战重试次数，也不复用失效的队伍占用。"""
@@ -800,6 +919,8 @@ class Walk:
         self.r.log.event("model_replan", n=self.battles + 1, attempt=self.attempt,
                          relay=relay, reason=reason, scan=self._model_scans)
         if self._model_scans > 2:
+            if self.batch_restart:
+                raise LineupBlocked(f"两次重扫仍无法确认阵容。{reason}", "dlg_team")
             if stalled:
                 raise PageStall(reason)
             raise Halt(f"L1/L2 两次重扫后仍无法确认阵容，保留本局。{reason}")
@@ -1136,6 +1257,42 @@ class Walk:
             r.log.say(f"      {self.why_retreat}：撤退重开。")
             r.log.event("event_restart", area=area, gain=gain, low=low)
 
+    def _matching_retreat(self):
+        return (self.want_retreat and not self.ended and self._retreat_request ==
+                (self.why_retreat, self.area, len(self.moves), self.attempt))
+
+    def _sync_goal(self):
+        if self.rejoin or (self.afk is not None and self.afk.recovering):
+            goal = TaskGoal(GoalKind.REJOIN_RUN if self.seen_pick3 else GoalKind.RECOVER_TO_LAB)
+        elif self._matching_retreat():
+            goal = TaskGoal(GoalKind.RETREAT_REFUND, self.why_retreat, True,
+                            "confirm" if self._refund_pending else "choose_or_confirm")
+        else:
+            goal = TaskGoal(GoalKind.PROGRESS_RUN)
+        if hasattr(self.r, "set_goal"):
+            self.r.set_goal(goal)
+        else:
+            self.r.goal = goal
+
+    def _begin_rejoin(self):
+        # 换日也会让最终确认框消失，需重新出发核实服务端是否已撤退。
+        refund_unverified = self.ended and not self.cleared
+        if refund_unverified or self.want_retreat or self._retreat_request or self._refund_pending or self._stall_retreat is not None:
+            self.r.log.event("daychange_interrupt", pending=self._refund_pending, reason=self.why_retreat,
+                             refund_unverified=refund_unverified)
+            if refund_unverified:
+                self.ended = False
+            self._daychange_reverify_retreat = bool(refund_unverified or (self.want_retreat and not self.ended))
+            self._refund_pending = False
+            self._retreat_request = self._stall_retreat = None
+            self._lineup_retreat = None
+            self.want_retreat = self.restart = False
+        self._moving = None
+        self.rejoin, self.pass_unsure = True, True
+        if not self.seen_pick3 and not self.ended:
+            self.departed = self.seen_confirm = False
+        self._sync_goal()
+
     def _on_daychange(self, s: Seen) -> None:
         """「日期变更」：国服每天 5 点换日，之后第一次和服务器说话就弹它，点「确认」游戏退回标题画面。"""
         r = self.r
@@ -1146,11 +1303,10 @@ class Walk:
         if not self.afk.can_see():
             r.log.shot(s.img, "daychange", png=True)
             raise Halt("游戏换日了（每天 5 点）：点「确认」以后会回到标题画面。" + AFK_BLIND)
+        box = ui_goal.daychange_box(s, BOX["daychange.ok"])
         self.afk.begin("游戏换日了（每天 5 点）")
-        self.rejoin, self.pass_unsure = True, True
-        if not self.seen_pick3 and not self.ended:   # 这一局还没真的开始（「出发」那一下被换日挡回来了）：回到首页从头出发
-            self.departed = self.seen_confirm = False
-        self._tap_wait(s, BOX["daychange.ok"], "确认（日期变更：游戏会回到标题画面）")
+        self._begin_rejoin()
+        self._tap_wait(s, box, "确认（日期变更：游戏会回到标题画面）")
 
     def _rejoined(self, s: Seen) -> None:
         """走回一局里面了：把“正在点 / 正在打”这些半截状态清掉，按现在看到的页面接着走。"""
@@ -1163,7 +1319,11 @@ class Walk:
         if self.want_retreat and not self.ended:
             self.want_retreat = self.restart = False
             raise Halt("重连后无法确认原撤退条件，保留本局")
+        if self._daychange_reverify_retreat:
+            self.r.log.say("换日重连后回到原局，将按当前最新画面重新核实是否继续撤退")
+            self._daychange_reverify_retreat = False
         self.rejoin, self.rejoin_taps, self.pass_unsure = False, 0, True
+        self._sync_goal()
         self.departed = self.seen_confirm = True
         self.fighting = self.arriving = False
         self.tag_attempts.clear()
@@ -1218,7 +1378,24 @@ class Walk:
             s = r.look()
             self._poll_combined_review()
             now = time.time()
-            lost_since = None if s.res.known else (lost_since or now)
+            if s.page == "dlg_daychange":
+                self._on_daychange(s)
+                return
+            if s.res.known:
+                lost_since = None
+            elif lost_since is None:
+                lost_since = now
+            if (lost_since is not None and now - lost_since >= 2 and s.page == "unknown"
+                    and getattr(s.res, "bar_y", None) is not None and self.afk is not None and self.afk.on):
+                peeled = self.afk.try_fix(s, now - lost_since)
+                if self.afk.recovering:
+                    self._begin_rejoin()
+                    return
+                if peeled:
+                    lost_since = None
+                    last_battle = now
+                    grace_until = None
+                    continue
             if lost_since is not None and now - lost_since > 25.0 and self.afk is not None and self.afk.on:
                 # 放 UB 动画时画面也会不认识几秒，但不会连着 25 秒：多半是连接出错之类的系统弹窗，交回主流程让挂机恢复看一眼
                 r.log.say("      …战斗画面换成了一个不认识的画面，已经 25 秒了：交回去看是不是系统弹窗")
@@ -1808,6 +1985,8 @@ class Walk:
         raise PageStall("地图往返找过以后，仍然没看到发光（能走）的格子")
 
     def _request_retreat(self, s, box, label):
+        if self._refund_pending:
+            raise Halt("仍在等待退票确认，不重复申请撤退")
         self._retreat_request = None
         if not self.want_retreat or not self.why_retreat or self.ended:
             raise Halt("撤退条件不完整，保留本局")
@@ -1819,39 +1998,83 @@ class Walk:
         if self.ended:
             r.wait_leave(s.page)
             return
-        expected = (self.why_retreat, self.area, len(self.moves), self.attempt)
-        if not self.want_retreat or self._retreat_request != expected:
-            r.log.event("retreat_blocked", reason="no_matching_request")
-            raise Halt("撤退弹窗与当前行程的撤退请求不匹配，未确认，保留本局")
-        box = None
-        for delay in (0, 0.5, 1.0):
+        self._sync_hands(s.page)
+        self._sync_goal()
+        # 败退时先选无报酬撤退，下一层才是退票确认。两层页面名相同，不能等页面名改变。
+        polls = iter((0.3,) * 20 if self._refund_pending else (0.5, 1.0))
+        waited = 0.0
+        # 顶层系统提示单独计时，最多额外等 9 秒，剥离后仍要有机会看见底层。
+        delay, overlay_polls = 0, 0
+        while delay is not None:
             if delay:
                 r.pause(delay)
-                fresh = r.look()
-                if fresh.page != "dlg_end" or fresh.res.busy:
-                    break
-                self._sync_hands(fresh.page)
-                s = fresh
-            refund, button = (k in r.book.marks and r.book.has_mark(s.img, k)
-                              for k in ("end3_refund", "end3_retreat"))
-            if refund and button:
-                box, label = BOX["end3.retreat"], "撤退（无报酬，退回通行证）"
+                waited += delay
+                s = r.look()
+                self._sync_hands(s.page)
+            if not self._matching_retreat():
+                r.log.event("retreat_blocked", reason="no_matching_request")
+                raise Halt("撤退弹窗与当前行程的撤退请求不匹配，未确认，保留本局")
+            if s.page == "dlg_daychange":
+                self._on_daychange(s)
+                return
+            bar = getattr(s.res, "bar_y", None)
+            unknown = s.page == "unknown" and bar is not None
+            if not unknown and s.page != "dlg_end":
+                raise Halt("退票确认期间页面变化，停止点击")
+            if s.res.busy:
+                delay = next(polls, None)
+                continue
+            box = None
+            layout = None if unknown else refund_layout(r.book, s.img)
+            if layout and not ui_goal.template_safe(s, layout):
+                r.log.shot(s.img, "end_refund_conflict", png=True)
+                raise Halt("撤退模板与当前弹窗文字冲突，未确认，保留本局")
+            if not layout:
+                semantic = ui_goal.semantic_refund_layout(s.img, bar)
+                if semantic:
+                    layout, box = semantic
+                elif unknown and self.afk is not None and self.afk.on:
+                    peeled = self.afk.try_fix(s, round(waited, 2))
+                    if self.afk.recovering:
+                        self._begin_rejoin()
+                        return
+                    if peeled:
+                        waited = 0
+                    overlay_polls += 1
+                    delay = 0.3 if overlay_polls <= 30 else None
+                    continue
+            if layout == "confirm" or (layout == "choose" and not self._refund_pending):
                 break
-            if not refund and not button and r.book.has_mark(s.img, "end_refund"):
-                box, label = BOX["end.ok"], "确认（撤退，退回通行证）"
-                break
-        if box is None:
+            delay = next(polls, None)
+        else:
             r.log.shot(s.img, "end_without_refund", png=True)
             raise Halt("撤退按钮或退票提示不完整，未确认，保留本局")
-        self._retreat_request = None
         if self._stall_retreat is not None:
             self._check_stall_restart(self._stall_retreat)
-        if r.tap(s, box, label) == "tapped":
-            self.ended = True
-        r.wait_leave(s.page)
+        if self._lineup_retreat is not None:
+            self._check_lineup_restart(self._lineup_retreat)
+        s.refund_action = layout, box
+        if layout == "choose":
+            result = r.tap(s, box or BOX["end3.retreat"], "撤退（无报酬，退回通行证）")
+            if result == "changed":
+                return  # Runner 已取消触摸，回主循环识别新顶层
+            if result != "tapped":
+                raise Halt("撤退选择未完成，停止点击")
+            self._refund_pending = True
+            self._sync_goal()
+            return
+        result = r.tap(s, box or BOX["end.ok"], "确认（撤退，退回通行证）")
+        if result == "changed":
+            return
+        if result != "tapped":
+            raise Halt("退票确认未完成，停止点击")
+        self._retreat_request = None
+        self._refund_pending = False
+        if not r.wait_leave(s.page):
+            raise Halt("已点退票确认但弹窗未消失，不重复点击，请核实当前进度")
+        self.ended = True
 
     def _on_map(self, s: Seen) -> None:
-        self.arena_event = False
         r = self.r
         if not self.seen_confirm:
             if not self.resume:
@@ -2098,6 +2321,8 @@ class Walk:
             r.wait_leave(s.page)
 
     def _enter_tile(self, kind: str) -> None:
+        # 斗技场选择后可能短暂闪回地图，只有实际进入下一格才清除事件来源。
+        self.arena_event = False
         self._resume_battle = False
         self.moves.append(kind)
         if kind != "normal":
@@ -2953,7 +3178,8 @@ class Walk:
         self.boss_preview = None
         expected = (self.area, self.enemy, self._boss_teams(), frozenset(self.run_units.items()), self.hands_seen,
                     tuple(sorted(self._relic_mods().items())))
-        if key != expected or self.attempt or self.joint_boss_disabled:
+        if (key != expected or self.attempt or self.joint_boss_disabled
+                or len(self.run_units) < 5 * self._boss_teams()):
             future.cancel()
             return
         guide = self.tweak or {}
@@ -3140,6 +3366,7 @@ class Walk:
         units, _, _ = joint["rows"][1]
         names, mods = self._combined_inputs(units, minimum=5 * count)
         stage = self._combined_stage(policy)
+        joint["task_missing"] = stage is None
         missing = [label for label, valid in (("接力名单", bool(names)), ("首领任务", stage is not None),
                                                ("遗物账本", mods is not None or not names)) if not valid]
         if missing:
@@ -3179,7 +3406,11 @@ class Walk:
                 reason = "任务未唯一确认" if opening.stage is None else self._partial_review_reason(mods, opening)
                 self._relay_skip(joint, reason)
             failed = self._failed_signatures(relay=True)
-            future = policy.nominate_relay(opening, team_count=count, **({"failed": failed} if failed else {}))
+            try:
+                future = policy.nominate_relay(opening, team_count=count, **({"failed": failed} if failed else {}))
+            except (RuntimeError, OSError) as exc:
+                self._relay_skip(joint, f"接力提名提交失败：{exc}")
+                return RelayStatus.INPUTS
             saved = joint["combined_job"] = key, opening, future
         _, opening, result = saved
         if result is None:
@@ -3288,6 +3519,68 @@ class Walk:
                    for card in actual]
         return all(len(indices) == 1 for indices in matches) and len({indices[0] for indices in matches}) == len(expected)
 
+    @staticmethod
+    def _formation_count(size, count):
+        # 队内顺序不影响站位，接力队之间的顺序有意义。只计数，不枚举大名单。
+        if size < 5 * count:
+            return 0
+        total = 1
+        for row in range(count):
+            total *= comb(size - 5 * row, 5)
+        return total
+
+    def _all_formations_lost(self, roster, count):
+        total = self._formation_count(len(roster), count)
+        if not total or total > min(self.attempt, len(self.tries)):
+            return False
+        lost = set()
+        for attempt in self.tries:
+            if attempt.get("team_count", count) != count:
+                continue
+            rows = {n: row["team"] for n, row in attempt.get("by_team", {}).items() if row.get("team")}
+            if count == 1 and attempt.get("team"):
+                if rows and set(rows.get(1, ())) != set(attempt["team"]):
+                    continue
+                rows.setdefault(1, attempt["team"])
+            if set(rows) != set(range(1, count + 1)):
+                continue
+            teams = [rows[i] for i in range(1, count + 1)]
+            names = {name for team in teams for name in team}
+            if all(len(team) == 5 for team in teams) and len(names) == 5 * count and names.issubset(roster):
+                lost.add(self._proposal_signature(teams, True))
+        return len(lost) == total
+
+    def _check_roster_exhaustion(self, tb, units):
+        # 只有现场完整名单能证明无队可编。模型候选为空、模拟输掉都不算实战败队。
+        boss = self.battle_kind == "boss"
+        if (tb.get("unread_portraits") or len(units) != len(tb["pool"])
+                or any(c.busy or (boss and c.selected) for _, _, c in tb["pool"])):
+            return False
+        roster = self._complete_roster(units)
+        if not roster or not set(self.run_units).issubset(roster):
+            return False
+        size = len(roster)
+        label = "首领战" if boss else "极难战"
+        if size < 5:
+            self._restart_after_mzq(f"{label}需要 5 人，已核实本局只有 {size} 人")
+            return True
+        wanted = self._boss_teams() if boss else 1
+        count = min(wanted, size // 5)
+        if self._all_formations_lost(roster, count):
+            if boss and self._can_escalate_relay(roster) and count < min(3, size // 5):
+                self._switch_mzq_relay(count + 1, "当前队数的阵容均已实战失败")
+            else:
+                self._restart_after_mzq(f"{label}已核实 {size} 人，{count} 队的全部阵容均已实战失败")
+            return True
+        if count < wanted:
+            self.boss_extra = count - self._boss_teams_base()
+            self.mzq_relay_required = False
+            self.boss_preview = self.tb = None
+            self._prepare_boss_teams()
+            self.r.log.say(f"      已核实首领战只有 {size} 人，改用 {count} 队重新编组。")
+            return True
+        return False
+
     def _on_team_role(self, s: Seen) -> None:
         """认名单里每张卡的职能和属性，按 strategy.choose_team 挑 5 个人，把队伍换成那 5 个，再自动装备、开打。
 
@@ -3371,13 +3664,17 @@ class Walk:
             kind = self.battle_kind
             # 人数不足可能触发撤退，不能仅用缓存名单佐证地图读数。
             expected = self.hud.get("chars")
-            verify_short = (self.combined_policy is not None and kind == "extreme" and not is_boss
-                            and self.moves[-1:] == ["extreme"] and not self.arena_event
-                            and (expected in (1, 2, 3, 4) or (expected == 5 and self.attempt > 0)))
+            count = self._boss_teams() if is_boss else 1
+            verify_roster = (self.combined_policy is not None and not self.arena_event
+                             and ((kind == "extreme" and not is_boss and self.moves[-1:] == ["extreme"])
+                                  or (kind == "boss" and boss == 1 and self.area in (3, 5)))
+                             and type(expected) is int and expected > 0
+                             and (expected < 5 * count or self._formation_count(expected, count)
+                                  <= min(self.attempt, len(self.tries))))
             named_battle = ((not is_boss and (kind == "extreme" or kind == "normal" and self.attempt > 0))
                             or (boss == 1 and kind == "boss" and self.attempt > 0 and self._boss_teams() == 1))
             if (tb["tabs"] is None and cur is not None and not tb.get("named_rescan")
-                    and self.joint_boss_scan is None and named_battle and not verify_short
+                    and self.joint_boss_scan is None and named_battle and not verify_roster
                     and self.run_units and not (self.unknown_joins or self.run_unnamed)
                     and self.hud.get("chars") == len(self.run_units) and not (self.took_over and not self.moves)):
                 weights = self._tag_weights(self.battle_kind, self._learning_enemy(), boss or 1)
@@ -3455,6 +3752,8 @@ class Walk:
                 if (boss == 1 or not is_boss and kind == "extreme") and self._rescan_team_roster(
                         s, tb, units, cur, is_boss):
                     return
+                if verify_roster and self._check_roster_exhaustion(tb, units):
+                    return
                 context = self._team_row_context(units, boss, weights)
                 if s.page == "dlg_team" and is_boss and self._boss_teams() > 1 and not self.joint_boss_disabled:
                     if not self._allocate_joint_boss(tb, units, context, weights):
@@ -3463,16 +3762,6 @@ class Walk:
                     joint = self.joint_boss_scan
             if joint is not None:
                 units, context, weights = joint["rows"][boss]
-            # 事件战也借用 extreme 标记。只在地图极难格且名单与地图人数一致时撤退。
-            if (verify_short and not named and not tb.get("unread_portraits")
-                    and len(self.run_units) <= len(units) == len(tb["pool"])
-                    and (roster := self._complete_roster(units))):
-                if len(roster) < 5:
-                    self._restart_after_mzq(f"极难战需要 5 人，已核实本局只有 {len(roster)} 人")
-                    return
-                if self._proposal_signature(roster, False) in self._failed_signatures(relay=False):
-                    self._restart_after_mzq("极难战仅有的 5 人阵容已经实战失败，无人可替换")
-                    return
             if self.attempt and (not is_boss or boss == 1) and not tb.get("retry_logged"):
                 failed = sorted(self._failed_signatures(relay=self._multi_boss()))
                 excluded = [" → ".join("、".join(team) for team in formation) for formation in failed]
@@ -3480,7 +3769,19 @@ class Walk:
                           + ("：" + "；".join(excluded) if excluded else "：没有可完整确认的同队数败阵") + "。")
                 r.log.event("retry_exclusions", n=self.battles + 1, attempt=self.attempt, formations=failed)
                 tb["retry_logged"] = True
-            relay = self._combined_relay(joint, boss) if is_boss else RelayStatus.INACTIVE
+            try:
+                relay = self._combined_relay(joint, boss) if is_boss else RelayStatus.INACTIVE
+            except (journey_combined.Unavailable, AD.Incomparable, MZQInputError) as exc:
+                self._retry_model_scan(str(exc), relay=True)
+                return
+            if relay is RelayStatus.INPUTS and joint and joint.get("task_missing"):
+                # 接力名单也漏人时先重建一次队伍占用，不能一直用名单重扫代替敌方重读。
+                if (len(units) < (self.hud.get("chars") or 0)
+                        and getattr(self, "_model_scan_key", None) != (self.battles, self.attempt, self._boss_teams())):
+                    self._retry_model_scan("接力名单与地图人数不一致", relay=True)
+                else:
+                    self._retry_enemy_task(s)
+                return
             if relay is RelayStatus.PENDING:
                 r.pause(0.25 if getattr(self, "_waiting_combined_review", False) else 0.06)
                 return
@@ -3543,16 +3844,23 @@ class Walk:
 
             if self.battle_kind == "normal":
                 tb["road_previous"] = self._road_prior_names(units, members)
-            waiting, combined = ((False, plan) if combined_relay else
-                                 self._combined_lineup(tb, units, plan, tweak2, targets, side=side))
+            try:
+                waiting, combined = ((False, plan) if combined_relay else
+                                     self._combined_lineup(tb, units, plan, tweak2, targets, side=side))
+            except (journey_combined.Unavailable, AD.Incomparable, MZQInputError) as exc:
+                self._retry_model_scan(str(exc), relay=combined_relay)
+                return
             if waiting:
                 r.pause(0.25 if getattr(self, "_waiting_combined_review", False) else 0.06)
                 return
             if self.combined_policy is not None:
                 decision = joint if combined_relay else tb
+                if decision.get("task_missing"):
+                    self._retry_enemy_task(s)
+                    return
                 if combined is None or (decision.get("team_source") != "l1l2"
                                         and decision.get("team_judge") != "mzq"):
-                    self._retry_model_scan("没有经模型核对的可用阵容", relay=combined_relay)
+                    self._retry_model_scan(decision.get("lineup_error") or "没有经模型核对的可用阵容", relay=combined_relay)
                     return
             est = None
             team_source, team_judge = "rules", None
@@ -4060,7 +4368,8 @@ class Walk:
             r.log.say(f"      这一场（{kind}）未确认具体敌阵。已保存敌阵画面。")
         r.log.event("enemy", battle=self.battle_kind, name=self.enemy, learning_name=self.learning_enemy,
                     how=got["how"], text=got["text"], bar=got["bar"], levels=self.enemy_levels,
-                    maximum_hp=self.enemy_max_hp, stage=self.enemy_stage, area=self.area)
+                    maximum_hp=self.enemy_max_hp, stage=self.enemy_stage, area=self.area,
+                    arena=self.arena_event, enemy_count=self.road_enemy_count)
         return True
 
     def _restart_after_mzq(self, reason):
@@ -4182,6 +4491,7 @@ class Walk:
         area_estimate = stage is None and self.battle_kind == "normal" and self.area in (1, 2, 3, 4, 5)
         if area_estimate:
             stage = policy.road_tasks(self.area, None, ()) or None
+        tb["task_missing"] = stage is None
         names, mods = self._combined_inputs(units)
         if stage is None or mods is None or self.advisor is None:
             if not tb.get("combined_missing"):
@@ -4190,6 +4500,7 @@ class Walk:
                                                        ("账号输入", self.advisor is not None))
                            if not valid]
                 reason = "开战输入尚未确认。" + "、".join(missing)
+                tb["lineup_error"] = reason
                 self.r.log.say(f"      L1/L2 与 MZQ 跳过。{reason}。")
                 self.r.log.event("combined_skip", n=self.battles + 1, area=self.area, stage=stage,
                                  reason=reason, enemy_levels=self.enemy_levels,
@@ -4246,12 +4557,17 @@ class Walk:
                 if self.battle_kind in ("extreme", "boss"):
                     opening = self._allow_unnamed_bench_review(opening, names, mods)
             except journey_combined.Unavailable as exc:
+                tb["lineup_error"] = str(exc)
                 self.r.log.event("combined_skip", n=self.battles + 1, area=self.area, stage=stage, reason=str(exc))
                 self.r.log.say(f"      L1/L2 跳过。{exc}。")
                 tb["combined"] = key, None, None
                 return False, None
             self._report_lineup_inputs(names, opening)
-            future = policy.nominate(opening) if eligible is None else policy.nominate(opening, eligible=eligible)
+            try:
+                future = policy.nominate(opening) if eligible is None else policy.nominate(opening, eligible=eligible)
+            except (RuntimeError, OSError) as exc:
+                tb["lineup_error"] = f"单队提名提交失败：{exc}"
+                return False, None
             tb["combined"] = saved = key, opening, future
         _, opening, result = saved
         if result is None:
@@ -4267,10 +4583,12 @@ class Walk:
             tb["combined_review_key"] = key
         if result.cancelled() or result.exception() is not None:
             reason = "L1/L2 提名取消" if result.cancelled() else str(result.exception())
+            tb["lineup_error"] = reason
             self.r.log.event("combined_skip", n=self.battles + 1, area=self.area, stage=stage, reason=reason)
             return False, None
         answer = result.result()
         if not answer or not answer.get("team") or answer.get("source") != "l1l2":
+            tb["lineup_error"] = "L1/L2 未返回可核对的提名"
             return False, None
         if projected := answer.get("projected_units"):
             self._report_inputs("单队按已读练度折算基础属性，技能窗口仍用参考值",
@@ -4278,6 +4596,8 @@ class Walk:
         if self.attempt and not self._retry_proposals(opening, answer, relay=False, log=False):
             waiting, source, formation = self._combined_offline_retry(tb, key, opening)
             if waiting or not formation:
+                if not waiting:
+                    tb["lineup_error"] = "模型未提供未试阵容，无法确认全部可用阵容均已实战失败"
                 return waiting, None
             answer = dict(answer, team=formation, source=source)
             if source != "l1l2" or not self._retry_proposals(opening, answer, relay=False, log=False):
@@ -4345,7 +4665,10 @@ class Walk:
             ids = {name: uid for uid, name in opening.names.items()}
             tried = {frozenset(ids[name] for name in names) for (names,) in self._failed_signatures(relay=False)
                      if all(name in ids for name in names)}
-            jobs = self.combined_policy.nominate_single_reserves(opening, ids.values(), tried)
+            try:
+                jobs = self.combined_policy.nominate_single_reserves(opening, ids.values(), tried)
+            except (RuntimeError, OSError) as exc:
+                raise journey_combined.Unavailable(f"替补提名提交失败：{exc}") from exc
             tb["combined_offline_reserves"] = key, jobs
         else:
             _, jobs = saved
@@ -4387,7 +4710,10 @@ class Walk:
         if not getattr(self, "attempt", 0):
             return set()
         failed = set()
+        count = self._boss_teams() if relay else 1
         for attempt in self.tries:
+            if attempt.get("team_count", count) != count:
+                continue
             if relay:
                 rows = attempt.get("by_team", {})
                 teams = [rows.get(n, {}).get("team") or [] for n in range(1, self._boss_teams() + 1)]
@@ -5253,13 +5579,35 @@ class Walk:
                 return int(match[1])
         return self.area
 
+    def _needs_cross_area_level(self):
+        # 单体同名、同最大生命仍可能有不同等级。多人阵容保留整组候选，不强行锁定单关。
+        return (self.battle_kind == "extreme" and not self.enemy_levels
+                and (self.area == 4 or getattr(self, "arena_event", False))
+                and (self.enemy_max_hp is not None or getattr(self, "road_enemy_count", None) == 1))
+
     def _combined_stage(self, policy):
         enemy = self._learning_enemy()
+        count = getattr(self, "road_enemy_count", None)
+        if self._needs_cross_area_level():
+            # 同名同血量在四、五区可能对应不同等级，禁止候选回退绕过缺级保护。
+            return None
+        if self.battle_kind in ("extreme", "boss") and count is not None and len(self.enemy_levels) > count:
+            return None
+        # 未认出首领时，少读一条等级与多认一个详情按钮可能分别落在两组不同关卡。
+        if (self.battle_kind == "boss" and self.advisor is not None and not enemy and count
+                and 0 < len(self.enemy_levels) < count
+                and policy.battle_tasks(self.advisor.inputs, "boss", self.area, len(self.enemy_levels),
+                                        self.enemy_levels, None, self.enemy_max_hp)):
+            return None
         stage = self._battle_stage(enemy)
         if (stage is not None and self.advisor is not None
                 and policy.exact_task(self.advisor.inputs, stage, self.battle_kind, self._task_area(stage))):
+            stages = getattr(self.advisor.inputs, "stages", None)
+            if count is not None and isinstance(stages, dict):
+                foes = stages.get(stage, {}).get("enemies")
+                if foes and len(foes) != count:
+                    return None
             return stage
-        count = getattr(self, "road_enemy_count", None)
         if self.battle_kind == "normal":
             return policy.road_tasks(self.area, count, self.enemy_levels) or None
         if self.advisor is not None:
@@ -6122,7 +6470,7 @@ class Walk:
                 self.tries[-1].update(how=self.lost_how, by_team=by_team)
             else:
                 self.tries.append({"how": self.lost_how, "team": [n for n in self.last_team if "/" not in n], "had": list(self.last_had),
-                                   "by_team": by_team,
+                                   "by_team": by_team, "team_count": self._boss_teams() if multi else 1,
                                    **({"front": self.last_front[0], "front_tough": self.last_front[1]} if self.last_front else {})})
             r.log.event("defeat_cause", how=self.lost_how, by_team=by_team, hp=hp, battle=self.battle_kind, attempt=self.attempt,
                         hp_log=[[t, v] for t, v in log[:: max(1, len(log) // 40)]])
@@ -7278,6 +7626,8 @@ class Walk:
     def _observed_stage(self):
         # 斗技场可能借用其他区域的敌阵。只放宽任务检索，地图进度保持原样。
         area = self.area or None
+        if self._needs_cross_area_level():
+            return None
         if (getattr(self, "arena_event", False) and self.battle_kind == "extreme"
                 and len(self.enemy_levels) == 1 and self.enemy_max_hp):
             area = None
@@ -7399,6 +7749,9 @@ class Walk:
         r.log.event("page_stall", page=fresh.page, reason=reason, count=count, area=self.area,
                     moves=len(self.moves), attempt=self.attempt)
         if count >= 3:
+            if self.batch_restart and fresh.page in ("dlg_team", "battle_ready"):
+                self._restart_blocked_lineup(fresh.page, reason)
+                return
             if self.at_final or self.settled or self.area not in range(1, 6):
                 raise Halt(f"{reason}，处于终局或区域未确认，保留本局")
             if self._stall_resume and self._stall_resume[0] == position and (
@@ -7438,11 +7791,48 @@ class Walk:
         white = (b > 205) & (g > 205) & (red > 205)
         return blue.mean() > 0.08 and white.mean() > 0.24
 
-    def _check_recovery(self, s, position, expected):
+    def _check_lineup_restart(self, position):
+        if (not self.batch_restart or not self._can_restart or not self._can_restart()
+                or not self.departed or not self.seen_confirm or not self.seen_pick3
+                or self.area not in range(1, 6) or self.took_over or self.pass_unsure or self.pass_before is None
+                or self.opening_map or self.hands_seen or position != self._stall_position()
+                or self.pending is not None or self._moving or self.fighting or self.rejoin
+                or self.cleared or self.ended or self.settled not in ("", "fight")
+                or (self.afk is not None and self.afk.recovering)):
+            raise Halt("编队恢复失败，无法确认原局、退票核对条件或重开额度，保留本局")
+
+    def _restart_blocked_lineup(self, page, reason):
+        """仅处理明确的编队故障。逐页确认，不能把未知页面或人工接管当作重开指令。"""
+        if page not in ("dlg_team", "battle_ready"):
+            raise Halt("未确认编队或战斗准备页，保留本局")
+        position = self._stall_position()
+        self._check_lineup_restart(position)
+        s = self.r.observe()
+        for source, box, label in (("dlg_team", "team.cancel", "取消编队"),
+                                   ("battle_ready", "ready.map", "查看地图")):
+            if source == "dlg_team" and page == "battle_ready":
+                continue
+            self._check_recovery(s, position, source, lineup=True)
+            self._check_lineup_restart(position)
+            if self._tap_wait(s, BOX[box], label) != "tapped":
+                raise Halt("编队恢复期间画面变化，保留本局")
+            s = self.r.observe()
+        self._check_recovery(s, position, "map", lineup=True)
+        self._check_lineup_restart(position)
+        self._lineup_retreat = position
+        self.want_retreat = self.restart = True
+        self.why_retreat = f"区域 {self.area} 编队恢复失败，退票补打。{reason}"
+        self.r.log.say(f"      {self.why_retreat}。本次不计入完成局数。")
+        self.r.log.event("lineup_restart", area=self.area, reason=reason, battle=self.battle_kind)
+        self._request_retreat(s, BOX["map.retreat"], "编队恢复失败，申请无报酬撤退")
+        if not self._matching_retreat():
+            raise Halt("未确认撤退请求，停止补打")
+
+    def _check_recovery(self, s, position, expected, *, lineup=False):
         self._sync_hands(s.page)
         if (position != self._stall_position() or self.rejoin or self.fighting or self.ended
                 or (self.afk is not None and self.afk.recovering) or self.cleared
-                or self.want_retreat or self.settled or self.at_final or self._moving):
+                or self.want_retreat or (not lineup and (self.settled or self.at_final)) or self._moving):
             raise Halt("恢复期间行程已变化，保留本局")
         if s.page != expected or s.res.busy:
             raise Halt(f"恢复时出现「{s.res.name}」，未继续操作，保留本局")
@@ -7541,12 +7931,28 @@ class Walk:
         route_position, route_page, switches = None, "", 0
         last_bet_page = ""
         while True:
+            self._sync_goal()
             s: Seen = r.observe()
             self._poll_combined_review()
             page = s.page
             self._sync_hands(page)
+            if page == "dlg_daychange":
+                self._on_daychange(s)
+                last, same = "", 0
+                continue
+            if self.afk is not None and self.afk.recovering and not self.rejoin:
+                self._begin_rejoin()
+            if self.rejoin and page not in OUTSIDE:
+                self._rejoined(s)
+            if page == "unknown" and self._matching_retreat() and getattr(s.res, "bar_y", None) is not None:
+                self._confirm_retreat(s)
+                continue
+            if self._refund_pending and page != "dlg_end":
+                raise Halt("选择无报酬撤退后未见退票确认，不重复点击")
             if self._stall_retreat is not None and not self.ended and page != "dlg_end":
                 raise Halt("卡顿撤退后未见匹配的退票弹窗，不重复点击，保留本局")
+            if self._lineup_retreat is not None and not self.ended and page != "dlg_end":
+                raise Halt("编队撤退后未见退票弹窗，停止补打")
             if self._moving and page != "dlg_move":
                 kind, hands = self._moving
                 self._moving = None
@@ -7625,15 +8031,6 @@ class Walk:
             if self.tag_result == "win" and page in ("map", "recruit_pick", "relic_pick", "result", "dlg_chest_result"):
                 self._settle_tag_attempts()
 
-            if page == "dlg_daychange":
-                self._on_daychange(s)
-                last, same = "", 0
-                continue
-            if self.afk is not None and self.afk.recovering:
-                self.rejoin = True                   # 连接出错那种是 Runner 里直接处理的，这里补上记号
-            if self.rejoin and page not in OUTSIDE:
-                self._rejoined(s)
-
             if page == "lab_home":
                 resume = self.rejoin and self.departed and self.seen_confirm and not self.ended
                 if self.afk is not None and self.afk.recovering and not resume:
@@ -7656,6 +8053,7 @@ class Walk:
                     self.result = {"ok": ok, "cleared": self.cleared, "at_final": self.at_final, "pass_diff": round(diff, 2), "taps": r.taps,
                                    "pass_note": pass_note, "pass_before": self.passes, "pass_after": pass_after,
                                    "retreat_confirmed": self.ended and not self.cleared,
+                                   "lineup_restart": self._lineup_retreat is not None,
                                    "moves": list(self.moves), "battles": self.battles,
                                    "why": "打完最终首领，已结算" if self.cleared else self.why_retreat, "restart": self.restart,
                                    "surveys": self.surveys, "seconds": round(time.time() - t_start, 1),
@@ -7773,6 +8171,11 @@ class Walk:
                     raise Halt("未加载 L1/L2 编队输入，保留本局。")
                 try:
                     self._on_team(s)
+                except LineupBlocked as exc:
+                    if not self.batch_restart:
+                        raise Halt(f"{exc}，保留本局") from None
+                    self._restart_blocked_lineup(exc.page, str(exc))
+                    last, same = "", 0
                 except PageStall as exc:
                     self._recover_stall(s, str(exc))
                     last, same = "", 0

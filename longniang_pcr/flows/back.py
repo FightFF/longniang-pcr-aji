@@ -11,6 +11,7 @@ from typing import Any
 
 from ..runner import Halt, Runner, Seen
 from .walk import BOX
+from ..ui_goal import GoalKind, TaskGoal, daychange_box
 
 IN_RUN = ("map", "battle", "battle_ready", "dlg_team", "dlg_pick3", "dlg_move", "win", "win_next", "defeat", "event", "dlg_shop",
           "recruit_pick", "relic_pick", "result", "dlg_chest_result")
@@ -24,6 +25,7 @@ class Back:
 
     def run(self) -> dict[str, Any]:
         r = self.r
+        r.set_goal(TaskGoal(GoalKind.RECOVER_TO_LAB, reason="回迷宫首页"))
         if r.recovery is None:
             raise Halt("没有挂上“挂机恢复”，这一项做不了")
         if not r.recovery.can_see():
@@ -47,7 +49,7 @@ class Back:
                 r.log.event("done", **out)
                 return out
             if page == "dlg_daychange":
-                if r.tap(s, BOX["daychange.ok"], "确认（日期变更：游戏会回到标题画面）") != "changed":
+                if r.tap(s, daychange_box(s, BOX["daychange.ok"]), "确认（日期变更：游戏会回到标题画面）") != "changed":
                     r.wait_leave(page)
             elif page in ("home", "adventure") and same >= 2 and r.recovery.nudge(s):
                 r.pause(0.8)                         # 点了没反应：上面多半盖着弹窗，先把它弄掉

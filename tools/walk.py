@@ -30,7 +30,7 @@ from longniang_pcr import notify as NT
 from longniang_pcr import loot as LT
 from longniang_pcr import damage as DM
 from longniang_pcr import chars as CH
-from longniang_pcr import config, console, journey_combined, ocr, paths, wiki
+from longniang_pcr import __version__, config, console, journey_combined, ocr, paths, wiki
 from longniang_pcr.device.device import Device, DeviceError
 from longniang_pcr.flows.walk import MOVE_NAMES, SHOP_OPT, Relap, Walk, load_event_defaults, shops_summary
 from longniang_pcr.human import Human, HumanParams
@@ -68,30 +68,111 @@ KIND_SHORT = {"normal": "普通战", "extreme": "极难", "boss": "首领"}
 LOSS_SHORT = {"timeout": "时间到了没打完", "front": "从前面一个个倒的", "collapse": "全队一起崩的", "wiped": "队伍倒了"}
 
 
+def stop_lines(log, flow, lap, reason):
+    """窗口末尾的停机摘要。只引用本趟已有读数，不再截图或操作游戏。"""
+    def short(value, limit):
+        text = " ".join(str(value).split())
+        return text if len(text) <= limit else text[:limit - 1] + "…"
+
+    recent = log.recent
+    seen = recent.get("see", {})
+    page = seen.get("page")
+    area = getattr(flow, "area", None) or "?"
+    moves = len(getattr(flow, "moves", ()))
+    lines = [f"【停机诊断】V{__version__} · 第 {lap} 局 · 区域 {area} · 已走 {moves} 格",
+             "停下了：" + short(reason, 90)]
+    last = seen.get("name") or page or "未知"
+    action = recent.get("action", {}).get("label")
+    lines.append(f"最近页面 {last}" + (f"｜上次操作 {short(action, 22)}" if action else ""))
+    if flow is not None and (page in ("dlg_team", "battle_ready", "battle", "defeat", "defeat_next")
+                             or (page == "dlg_end" and flow.moves and flow.moves[-1] in KIND_SHORT)
+                             or "敌方关卡" in reason or "重读敌方" in reason):
+        kind = KIND_SHORT.get(flow.battle_kind, "战斗")
+        levels = "/".join(map(str, flow.enemy_levels)) or "未知"
+        hp = flow.enemy_max_hp
+        count = getattr(flow, "road_enemy_count", None)
+        lines.append(f"{kind} · {flow.enemy or '敌名未知'} · 第 {flow.attempt + 1} 次挑战"
+                     f"｜己方 {flow.hud.get('chars') or '?'} 人")
+        lines.append(f"敌方 {count if count is not None else '?'} 体｜等级 {levels}"
+                     f"｜最大生命 {hp if hp is not None else '未知'}")
+        retry = recent.get("enemy_task_retry")
+        replan = recent.get("model_replan")
+        conflict = recent.get("enemy_task_conflict")
+        if retry and (not replan or retry["t"] >= replan["t"]):
+            result = "已匹配" if retry.get("confirmed") else "尚未确认"
+            lines.append(f"敌方重读 {retry['scan']}/2，关卡{result}")
+        elif replan:
+            skip = recent.get("combined_relay_skip" if replan.get("relay") else "combined_skip", {})
+            lines.append(f"名单重扫 {min(replan['scan'], 2)}/2｜{short(skip.get('reason') or replan['reason'], 32)}")
+        if conflict and not (retry and retry.get("confirmed")):
+            ids = "、".join(str(c["quest"]) for c in conflict["candidates"])
+            lines.append(conflict["issue"] + (f"｜参考关卡 {ids}" if ids else ""))
+    returned = recent.get("collection_return")
+    if returned and not returned["refunded"]:
+        before, after = returned.get("passes_before"), returned.get("passes_after")
+        lines.append(f"退票未核实｜出发前 {before if before is not None else '?'} 张"
+                     f"｜返回后 {after if after is not None else '?'} 张")
+    elif getattr(flow, "_refund_pending", False):
+        lines.append("已选无报酬撤退，尚未核实退票。请先检查弹窗和票数。")
+    elif getattr(flow, "want_retreat", False) and getattr(flow, "why_retreat", ""):
+        lines.append("撤退原因 " + short(flow.why_retreat, 38))
+    stall = recent.get("page_stall")
+    if (stall and stall.get("moves") == moves and stall.get("area") == area and stall.get("page") == page
+            and stall.get("attempt") == getattr(flow, "attempt", None)):
+        lines.append(f"同页异常 {stall['count']} 次｜{short(stall['reason'], 30)}")
+    lines.append(f"记录 {log.dir.name}｜请截取以上信息")
+    return lines
+
+
+def save_clear(folder: Path, lap: int, row: dict) -> None:
+    """每次结算独立保存。整批小结仍由任务退出时写入。"""
+    score = row["score"]
+    result = f"实得 {score:,} 分" if score is not None else "实得分未读出"
+    head = f"第 {lap} 局打通了　{row['guild']}　{result}"
+    details = attempt_lines(row)
+    target = folder / f"clear-{lap:06d}.txt"
+    tmp = target.with_suffix(".tmp")
+    tmp.write_text("\n".join([time.strftime("%Y-%m-%d %H:%M"), head, *details]) + "\n", encoding="utf-8")
+    tmp.replace(target)
+
+
 def summary_lines(title: str, started: float, ending: str, rows: list[dict], recoveries: list[str], yields: list[float] | None = None) -> list[str]:
     """一次运行的小结（写进记录文件夹的 summary.txt，第二天不用翻几十万字的流水账）：每一趟一行。"""
     took = time.time() - started
     out = [f"{title}　{time.strftime('%Y-%m-%d %H:%M', time.localtime(started))} 开始，用时 {int(took // 3600)} 小时 {int(took % 3600 // 60)} 分",
            f"怎么结束的：{ending or '你点了停止'}"]
-    done = [r for r in rows if r.get("score")]
-    if done:
-        out.append(f"走完的 {len(done)} 局：平均估分 {sum(r['score'] for r in done) / len(done):,.0f}，最高 {max(r['score'] for r in done):,}")
+    cleared = [r for r in rows if r.get("cleared")]
+    if cleared:
+        scores = [r["score"] for r in cleared if r.get("score") is not None]
+        summary = f"通关 {len(cleared)} 局，读到实得分 {len(scores)} 局"
+        if scores:
+            summary += f"，平均实得 {sum(scores) / len(scores):,.0f}，最高 {max(scores):,}"
+        out.append(summary)
+    estimates = [r["score"] for r in rows if not r.get("cleared") and r.get("score") is not None]
+    if estimates:
+        out.append(f"未结算的 {len(estimates)} 趟：平均估分 {sum(estimates) / len(estimates):,.0f}，最高 {max(estimates):,}")
     for r in rows:
-        out.append(f"  第 {r['n']} 趟　{r['guild']}　{r['result']}"
-                   + (f"　估分 {r['score']:,}" if r.get("score") else "")
-                   + f"　{r['minutes']:.0f} 分钟　{r['moves']} 格、{r['battles']} 场战斗" + (f"（输 {r['losses']} 场）" if r.get("losses") else ""))
-        fights = r.get("fights") or []
-        name = lambda f: f"区域 {f.get('area')} {KIND_SHORT.get(f.get('kind'), '战斗')}" + (f"·{f['enemy']}" if f.get("enemy") else "")      # noqa: E731
-        lost = [f for f in fights if not f.get("win")]
-        if lost:
-            out.append("      输的：" + "；".join(name(f) + (f"（{LOSS_SHORT.get(f.get('how'), '')}）" if LOSS_SHORT.get(f.get("how")) else "") for f in lost))
-        slow = sorted((f for f in fights if f.get("win") and isinstance(f.get("game"), (int, float))), key=lambda f: -f["game"])[:3]
-        if slow and slow[0]["game"] >= 30:
-            out.append("      赢得最慢的：" + "；".join(f"{name(f)} 游戏里 {f['game']} 秒" for f in slow if f["game"] >= 30))
+        out.extend(attempt_lines(r))
     if recoveries:
         out.append(f"从游戏外面走回迷宫 {len(recoveries)} 次：" + "；".join(recoveries))
     if yields:
         out.append(f"你中途自己动手点过模拟器，我停手让了 {len(yields)} 次，一共 {sum(yields):.0f} 秒")
+    return out
+
+
+def attempt_lines(r: dict) -> list[str]:
+    out = []
+    out.append(f"  第 {r['n']} 趟　{r['guild']}　{r['result']}"
+               + (f"　{'实得' if r.get('cleared') else '估分'} {r['score']:,}" if r.get("score") is not None else "")
+               + f"　{r['minutes']:.0f} 分钟　{r['moves']} 格、{r['battles']} 场战斗" + (f"（输 {r['losses']} 场）" if r.get("losses") else ""))
+    fights = r.get("fights") or []
+    name = lambda f: f"区域 {f.get('area')} {KIND_SHORT.get(f.get('kind'), '战斗')}" + (f"·{f['enemy']}" if f.get("enemy") else "")      # noqa: E731
+    lost = [f for f in fights if not f.get("win")]
+    if lost:
+        out.append("      输的：" + "；".join(name(f) + (f"（{LOSS_SHORT.get(f.get('how'), '')}）" if LOSS_SHORT.get(f.get("how")) else "") for f in lost))
+    slow = sorted((f for f in fights if f.get("win") and isinstance(f.get("game"), (int, float))), key=lambda f: -f["game"])[:3]
+    if slow and slow[0]["game"] >= 30:
+        out.append("      赢得最慢的：" + "；".join(f"{name(f)} 游戏里 {f['game']} 秒" for f in slow if f["game"] >= 30))
     return out
 
 
@@ -187,7 +268,7 @@ def main() -> int:
         laps = max(1, min(50, args.laps or 2))
     elif settle_spend:
         laps = max(1, min(50, int(args.laps or wk.get("laps", 1) or 1)))
-    miss_cap = max(1, int(wk.get("settle_max_tries", 30) or 30))      # 勾了门票、定了分数线：最多允许这么多局没到分（都是撤退，不用门票），再多就停
+    miss_cap = max(1, int(wk.get("settle_max_tries", 30) or 30))  # 每个目标局单独累计，成功结算后清零
     key = str(cfg.get("stop_key", "F12"))
     tier = TR.get(args.tier or wk.get("tier", TR.DEFAULT))
     reroll = TR.reroll_of(wk.get("reroll") if isinstance(wk.get("reroll"), dict) else None)
@@ -265,7 +346,7 @@ def main() -> int:
         elif settle_spend:
             log.say(f"  五个区域一路走到最终首领跟前（一共 30 格），然后打最终首领、结算——每成功打完一局用 1 张门票，一共打 {laps} 局（你这一次勾了「使用门票」）。")
             if settle:
-                log.say(f"  分数线 {settle:,}：走到最终首领跟前先算“把它打掉能得多少分”，没到就「撤退（无报酬）」重打——门票不用、不算一局（最多允许 {miss_cap} 局没到分）。")
+                log.say(f"  分数线 {settle:,}：最终首领前估分不足就无报酬撤退重打，不计完成局数。每局累计 {miss_cap} 次未达分时停止，成功结算后清零。")
         else:
             log.say("  五个区域一路走到最终首领跟前（一共 30 格），到了就停下、任务结束——不撤退，也不打最终首领（没有勾「使用门票」，不会用门票）。")
             log.say("  停下以后这一局交给你：自己打掉最终首领就结算；不想要就在地图上点「撤退（无报酬）」。")
@@ -273,6 +354,8 @@ def main() -> int:
     else:
         log.say("  走几格再撤退" + mode)
         log.say("  会真的打战斗（AUTO）、选角色和遗物；不在商店买东西；区域 3 的首领会打，最终首领不打。最后撤退，门票不会少。")
+    if laps > 1 and (settle_spend or args.retreat_loop):
+        log.say(f"  多局任务遇到编队或关卡识别故障时先重试，仍失败则核实退票后补打，不计完成局数。每局共用 {max_restarts} 次重开额度。")
     if args.resume:
         log.say("  请把游戏停在「迷宫首页」，或者直接停在进行中那一局的地图上。")
         log.say("  这一次勾了「接着打进行中的一局」：游戏里有一局打到一半的话，从地图接手往下打（后面和工具自己开的局一样走，"
@@ -522,7 +605,8 @@ def main() -> int:
     rows: list[dict] = []                            # 每一趟一行，最后写小结
     t_begin = time.time()
     activity = "循环采集" if args.retreat_loop else "按饰品连续刷" if args.farm else "黎明界迷宫" if args.full else "走几格"
-    title = f"龙娘PCR·阿吉魔改版 · {activity}"
+    title = f"龙娘PCR·阿吉魔改版 V{__version__} · {activity}"
+    diagnostic = []
     attempt_no, first_row = 0, 0
     base_taps, base_seconds = limits.max_taps, limits.max_seconds
     lap, restarts, relaps, adopt, misses = 1, 0, 0, False, 0
@@ -569,6 +653,8 @@ def main() -> int:
                 log.say(f"  这一局打「{guild}」：{why_guild}。")
             else:
                 log.say(f"  公会：{guild}。")
+            log.recent.clear()
+            log.event("walk_attempt", version=__version__, lap=lap, guild=guild)
             flow = Walk(runner, GD.mark_of(guild), guild, steps=steps, pick=pick,
                         event_defaults=events, battle_timeout=float(wk.get("battle_timeout", 300)), survey=survey,
                         unknown_event=str(wk.get("unknown_event", "first")), slot_bet=bool(wk.get("slot_bet", False)),
@@ -584,6 +670,7 @@ def main() -> int:
                         auto_equip=auto_equip, settle_score=settle, settle_spend=settle_spend, final_stop=final_stop,
                          resume=resume, combined_policy=combined, estimate=estimate,
                          combined_rewards_required=True,
+                         batch_restart=laps > 1 and (settle_spend or args.retreat_loop),
                          can_restart=lambda: restarts < max_restarts and (stop_ts is None or time.time() < stop_ts),
                          capture_battle_hud=bool(wk.get("capture_battle_hud", False)))
             adopt, resume = False, False
@@ -601,14 +688,22 @@ def main() -> int:
                 adopt = True
                 continue
             took = bool(res.get("took_over"))            # 这一局是接手的：是哪个公会、出发前有几张门票，工具都没看到
+            if res.get("lineup_restart") and not (res.get("retreat_confirmed") and res.get("ok")
+                                                   and res.get("restart") and not res.get("cleared")):
+                raise Halt("编队异常后未确认退票，停止补打")
             pass_note = ("这一局是接手的，出发前的门票数量我没看到，没法比（撤退会把这一局的门票退回，可以看一眼）" if took
                          else res.get("pass_note") or "门票数量和出发前一样")
             score = res.get("result_score") if res.get("cleared") else res.get("score_if_cleared") if res.get("at_final") else None
             rows.append({"n": len(rows) + 1, "guild": "（接手的一局）" if took else guild, "fights": res.get("fights") or [], "minutes": res.get("seconds", 0) / 60.0, "moves": len(res["moves"]), "battles": res["battles"],
-                         "losses": res.get("losses"), "score": score,
+                         "losses": res.get("losses"), "score": score, "cleared": res.get("cleared"),
                          "result": "打通了" if res.get("cleared") else "停在最终首领跟前" if res.get("hold") else "没到分，撤退重打" if res.get("settled") == "redo"
                          else "走到最终首领跟前，撤退" if res.get("at_final")
                          else f"撤退（{res.get('why') or '没写原因'}）"})
+            if res.get("cleared"):
+                try:
+                    save_clear(log.dir, lap, rows[-1])
+                except OSError as exc:
+                    log.say(f"  ! 第 {lap} 局通关记录保存失败：{exc}")
             if args.retreat_loop:
                 refunded = res.get("retreat_confirmed") and res.get("ok") and not res.get("cleared")
                 log.event("collection_return", n=lap, refunded=bool(refunded), reached_final=bool(res.get("at_final")),
@@ -636,6 +731,7 @@ def main() -> int:
                     left = loot.left()
                     log.say("  还差：" + "、".join(f"{k} {n} 个" for k, n in left.items()) + "。")
                 elif settle_spend:                   # 黎明界迷宫 + 使用门票：成功打完一局
+                    misses = 0
                     log.say(f"  ✓ 第 {lap} 局打完了：最终首领打掉、已经结算，用了 1 张门票"
                             + (f"（实得 {score:,} 分）" if score is not None else "（实得分未读出）") + "。")
                     if lap >= laps:
@@ -646,14 +742,16 @@ def main() -> int:
                 ending = "停在最终首领跟前，交给你了"
                 break
             elif res.get("settled") == "redo":       # 勾了门票、定了分数线，这一局没到分：已经撤退（门票没用），不算一局
+                if not res.get("retreat_confirmed") or not res.get("ok"):
+                    raise Halt("未达分撤退后未确认退票，停止补打")
                 misses += 1
                 log.say(f"  这一局没到分（估分 {res.get('score_if_cleared') or 0:,}，分数线 {settle:,}）：已经撤退，门票没用，不算一局。")
                 if misses >= miss_cap:
-                    log.say(f"  已经有 {misses} 局没到分了，到上限（设置里的 walk.settle_max_tries）了，先停在这里。分数线是不是定高了？")
-                    ending = f"{misses} 局都没到 {settle:,} 分，停下了"
+                    ending = f"第 {lap} 局累计 {misses} 次未达到 {settle:,} 分，已达本局上限，停下了"
+                    log.say(f"  {ending}（设置里的 walk.settle_max_tries）。")
                     break
                 log.say("")
-                log.say(f"  —— 再来一局（第 {lap} 局还没打成；没到分的已经有 {misses} 局，上限 {miss_cap}）——")
+                log.say(f"  —— 重打第 {lap} 局（本局未达分 {misses}/{miss_cap} 次）——")
                 continue
             elif not res["ok"]:
                 log.say("  ! 撤退后门票核对失败：" + (res.get("pass_note") or f"读不出数量，画面与出发前不同（差异 {res['pass_diff']}）。"))
@@ -723,29 +821,33 @@ def main() -> int:
     except Stopped as e:
         ending = ""                                  # 你自己点的停止：不用再通知
         log.say(f"\n  已停止：{e}。手指已经抬起，游戏停在当前画面。")
-        log.say("  这一局还在进行中：不想要这一局，在地图上手动点「撤退（无报酬）」即可，门票不会少。")
         log.event("stopped", why=str(e), moves=flow.moves if flow else [])
     except Halt as e:
         ending = f"停下了：{e}"
-        log.say(f"\n  停下了：{e}")
-        log.say("  游戏停在当前画面，没有继续点。这一局还在进行中：不想要这一局，在地图上手动点「撤退（无报酬）」即可，门票不会少。")
-        log.say("  把下面这个文件夹告诉我就行。")
+        log.say(f"\n  停下了：{e}", detail=True)
         log.event("halt", why=str(e), moves=flow.moves if flow else [])
         log.dump_recent("halt")
         code = 1
     except KeyboardInterrupt:
         ending = ""
-        log.say("\n  已停止（Ctrl+C）。这一局还在进行中，需要的话手动撤退。")
+        log.say("\n  已停止（Ctrl+C）。请核对当前游戏画面。")
     except DeviceError as e:
         ending = f"设备出错：{e}"
         log.say(f"\n  × 设备出错：{e}")
         code = 1
     except Exception as e:  # noqa: BLE001 —— 程序自己的错：写进记录再停，别让它只在黑窗口里闪一下
-        ending = f"工具自己出错了：{type(e).__name__}"
+        import traceback
+        source = traceback.extract_tb(e.__traceback__)[-1]
+        ending = f"工具异常 {type(e).__name__}（{Path(source.filename).name} 第 {source.lineno} 行）"
         log.crash(e, moves=flow.moves if flow else [])
-        log.say("  这一局还在进行中：不想要这一局，在地图上手动点「撤退（无报酬）」即可，门票不会少。把下面这个文件夹告诉我就行。")
         code = 1
     finally:
+        if code and ending:
+            try:
+                diagnostic = stop_lines(log, flow, lap, ending.removeprefix("停下了："))
+                log.event("stop_diagnostic", version=__version__, lines=diagnostic)
+            except Exception:
+                diagnostic = [f"【停机诊断】V{__version__}", ending, f"记录 {log.dir.name}"]
         if combined is not None:
             combined.close()
         if not chars.save():
@@ -759,12 +861,12 @@ def main() -> int:
             recoveries, waits = list(runner.recovery.log), list(hands.waits) if hands is not None else None
             lines = summary_lines(title, t_begin, finish, rows, recoveries, waits)
             recorded = summary_lines(title, log.t0, finish, rows[first_row:], []) if args.retreat_loop else lines
-            (log.dir / "summary.txt").write_text("\n".join(recorded) + "\n", encoding="utf-8")
+            (log.dir / "summary.txt").write_text("\n".join(recorded + diagnostic) + "\n", encoding="utf-8")
             if len(rows) > 1:
                 log.say("")
                 log.say("  —— 小结 ——")
-                for line in lines:
-                    log.say("  " + line)
+                for i, line in enumerate(lines):
+                    log.say("  " + line, detail=(i == 1 and bool(diagnostic)) or line.startswith("  "))
         except Exception:  # noqa: BLE001 —— 小结写不出来不影响别的
             pass
         if ending and bool(cfg.get("notify", True)):
@@ -784,7 +886,9 @@ def main() -> int:
             log.say(f"  这一次运行里从游戏外面走回迷宫 {len(runner.recovery.log)} 次：{'；'.join(runner.recovery.log)}。")
         watcher.close()
         dev.close()
-    log.say(f"  记录和截图在：{log.dir}")
+    log.say(f"  记录和截图在：{log.dir}", detail=bool(diagnostic))
+    for line in diagnostic:
+        log.say("  " + line)
     log.close()
     return code
 

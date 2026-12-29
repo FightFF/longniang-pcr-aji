@@ -301,18 +301,35 @@ MAX_RUNS_SHOWN = 2000     # 「运行记录」最多列这么多次（新的在�
 
 
 def run_records(root: Path) -> list[dict[str, str]]:
-    """测试分支运行记录，新的在前：每个有 summary.txt 的文件夹一条。
-    when = 什么时候开始的；head = 一句话（怎么结束的）；text = 那次的小结全文。"""
+    """新任务逐局展示，旧记录和没有通关的任务仍展示整份小结。"""
     try:
-        dirs = sorted((d for d in paths.tag_scoring_runs_dir(root).iterdir() if (d / "summary.txt").is_file()),
-                      key=lambda d: d.name, reverse=True)
+        dirs = sorted(paths.tag_scoring_runs_dir(root).iterdir(), key=lambda d: d.name, reverse=True)
     except OSError:
         return []
     out = []
-    for d in dirs[:MAX_RUNS_SHOWN]:
+    for d in dirs:
+        if len(out) >= MAX_RUNS_SHOWN:
+            break
+        if not d.is_dir():
+            continue
         try:
             text = (d / "summary.txt").read_text(encoding="utf-8")[:3000].strip()
-        except OSError:
+        except (OSError, UnicodeError):
+            text = ""
+        start = len(out)
+        for record in sorted(d.glob("clear-*.txt"), reverse=True):
+            try:
+                when, head, detail = record.read_text(encoding="utf-8").strip().split("\n", 2)
+            except (OSError, ValueError):
+                continue
+            out.append({"name": f"{d.name}/{record.stem}", "when": when, "head": head, "text": detail})
+            if len(out) >= MAX_RUNS_SHOWN:
+                break
+        if len(out) > start:
+            if text:
+                out[start]["text"] += "\n\n【任务小结】\n" + text
+            continue
+        if not text:
             continue
         m = re.match(r"(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)", d.name)
         when = f"{m.group(1)}-{m.group(2)}-{m.group(3)} {m.group(4)}:{m.group(5)}" if m else d.name
@@ -337,6 +354,12 @@ def stats(root: Path) -> dict[str, Any]:
 
 
 _WHY = ("停下了", "已停止", "× ", "×", "！", "! ")
+
+# MuMu 原生库直接写子进程 stdout。只过滤完整的坐标调试行，保留异常及交互提示。
+_MUMU_COORD = re.compile(
+    r"\s*(?:(?:(?:before|after)\s+convert\s*:\s*)?x_point:\s*-?\d+,\s*y_point:\s*-?\d+"
+    r"|(?:before convert:\s*)?x:\s*-?\d+,\s*y:\s*-?\d+,\s*width:\s*\d+,\s*height:\s*\d+,\s*rotation:\s*-?[\d.]+"
+    r"(?:,\s*product_major:\s*\d+)?|product_major:\s*\d+),?\s*", re.I)
 
 
 def child_python(python: str = sys.executable) -> str:
@@ -414,6 +437,7 @@ class Launcher:
         with self.lock:
             parts = (self.tail + text).replace("\r\n", "\n").replace("\r", "\n").split("\n")
             tail = parts.pop()
+            parts = [line for line in parts if not _MUMU_COORD.fullmatch(line)]
             if tail != self.tail:
                 self.tail, self.tail_t = tail, time.time()
             self.lines.extend(parts)
@@ -1386,7 +1410,7 @@ async function poll(){
   drawChips(s.facts || {});
   const finishedMzq = checkMzqCompletion && mzqRefreshPending && !running;
   if (finishedMzq) mzqRefreshPending = false;
-  if (wasRunning && !running) loadStats();
+  if ((wasRunning && !running) || s.lines.some(line => line.includes("✓ 打通了："))) loadStats();
   if ((wasRunning && !running) || finishedMzq) reloadMenu();
   wasRunning = running;
   setButtons();

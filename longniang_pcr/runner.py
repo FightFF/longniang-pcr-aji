@@ -17,6 +17,8 @@ import numpy as np
 
 from .device.device import DeviceError, TouchError
 from .human import Human
+from . import afk, ui_goal
+from .ui_goal import GoalKind, TaskGoal
 from .runlog import RunLog
 from .stop import StopFlag, Stopped
 from .vision.pages import NORM_H, NORM_W, PageBook, PageResult
@@ -54,9 +56,24 @@ class Seen:
     res: PageResult
     t: float = field(default_factory=time.time)      # 这一眼是什么时候看的（点之前“反应 / 想一想”的时间从这一刻算起）
 
+    overlay_action: afk.Act | None = None
+    refund_action: tuple[str, NBox | None] | None = None
+
     @property
     def page(self) -> str:
         return self.res.page
+
+
+def refund_layout(book, img):
+    """两层结束确认共用 dlg_end，退票提示和按钮必须属于同一布局。"""
+    three, button = (k in book.marks and book.has_mark(img, k)
+                     for k in ("end3_refund", "end3_retreat"))
+    two = book.has_mark(img, "end_refund")
+    if three and button and not two:
+        return "choose"
+    if two and not three and not button:
+        return "confirm"
+    return None
 
 
 def _default_ask(prompt: str) -> str:
@@ -78,6 +95,7 @@ class Runner:
         self.t0 = time.time()
         self.taps = 0
         self.step_no = 0
+        self.goal = TaskGoal(GoalKind.PROGRESS_RUN)
         self.recovery: Any = None                    # 挂机恢复（afk.Recovery）：认不出的画面先让它看一眼；没挂就和以前一样
         self.hands: Any = None                       # 你手动操作模拟器时先让一让（hands.Hands）；没挂就和以前一样
         self.hands_poll = 0.5
@@ -173,6 +191,12 @@ class Runner:
                            recognize_ms=round((end-ready)*1000, 2))
         return Seen(img, result)
 
+    def set_goal(self, goal: TaskGoal) -> None:
+        self.goal = goal
+
+    def try_peel_overlay(self, seen, waited=0.0):
+        return self.recovery is not None and self.recovery.try_fix(seen, waited)
+
     def observe(self, quiet: bool = False) -> Seen:
         """等到出现一个认识的、可以操作的页面（连续两次看到同一个页面才算数）。
 
@@ -200,7 +224,12 @@ class Runner:
             settled, self.settled = self.settled, None       # “已经等稳了”只管紧接着的这一眼
             if not s.res.known:
                 unknown_since = unknown_since or now
-                if self.recovery is not None and self.recovery.try_fix(s, now - unknown_since):
+                # 未匹配标题的结束确认也必须走 Walk 的请求校验，不能在 Recovery 里直接点。
+                if (s.page == "unknown" and getattr(s.res, "bar_y", None) is not None
+                        and self.goal.kind == GoalKind.RETREAT_REFUND and self.goal.allow_refund_retreat
+                        and not (self.recovery and self.recovery.recovering)):
+                    return s
+                if self.try_peel_overlay(s, now - unknown_since):
                     # 换日、连接出错、标题画面这类：它认得，已经点了一下。重新计时，接着看
                     unknown_since, prev, start = None, None, time.time()
                     continue
@@ -295,7 +324,10 @@ class Runner:
         while time.monotonic() < end:
             self._check_limits()
             s = self.look()
-            if s.page != page:
+            # 退票标题偶尔失配，unknown 和 dlg_end 互换不能证明确认已生效。
+            refund_dialog = (page in ("unknown", "dlg_end") and self.goal.kind == GoalKind.RETREAT_REFUND
+                             and (s.page == "dlg_end" or (s.page == "unknown" and s.res.bar_y is not None)))
+            if s.page != page and not refund_dialog:
                 return True
             if timeout >= 3 and not extended:
                 # 只在整幅画面连续静止时延长一次。短轮询和正常过场保持原节奏。
@@ -324,6 +356,33 @@ class Runner:
                 self.log.say(f"      画面已经变成「{again.res.name}」了，取消操作，重新看。")
                 self.log.event("skip_changed", page=seen.page, now=again.page, label=label)
                 return False
+            overlay = getattr(seen, "overlay_action", None)
+            if isinstance(overlay, afk.Act):
+                # 两层弹窗可能都叫 unknown。按钮消失、换位或变成其他动作时取消触摸。
+                items = afk.read_screen(again.img)
+                bar = getattr(again.res, "bar_y", None)
+                goal = TaskGoal(GoalKind.REJOIN_RUN) if getattr(self.recovery, "recovering", False) else self.goal
+                current = ui_goal.decide_for_goal(items, True, goal, False, True, bar) if items and bar is not None else None
+                if (again.res.busy or not isinstance(current, afk.Act) or current.kind != overlay.kind
+                        or not ui_goal.same_button(current.box, overlay.box)):
+                    self.log.event("skip_changed", page=seen.page, label=label, why="overlay")
+                    return False
+            elif seen.page == "dlg_end" or (seen.page == "unknown" and
+                    getattr(self, "goal", None) and self.goal.kind == GoalKind.RETREAT_REFUND):
+                def layout(frame):
+                    result = refund_layout(self.book, frame.img) if frame.page == "dlg_end" else None
+                    if result:
+                        return (result, None) if ui_goal.template_safe(frame, result) else None
+                    return ui_goal.semantic_refund_layout(frame.img, getattr(frame.res, "bar_y", None))
+
+                before = getattr(seen, "refund_action", None) or layout(seen)
+                after = None if again.res.busy else layout(again)
+                # 模板没有 OCR 框。识别来源切换时取消旧触摸，让主循环按新画面重新选点。
+                if (seen.res.busy or not before or not after or before[0] != after[0]
+                        or (before[1] is None) != (after[1] is None)
+                        or (before[1] and after[1] and not ui_goal.same_button(before[1], after[1]))):
+                    self.log.event("skip_changed", page=seen.page, label=label, why="refund_layout")
+                    return False
             if attempt or time.monotonic() - started < 1:
                 return True
             self.log.event("slow_capture_recheck", page=seen.page, label=label)

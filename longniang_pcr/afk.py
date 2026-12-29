@@ -117,69 +117,15 @@ def _find(texts: list[tuple[str, tuple[int, int, int, int]]], words: tuple[str, 
 
 def decide(items: list[tuple[str, tuple[int, int, int, int], float]], dialog: bool, recovering: bool,
            poke_ok: bool, generic_ok: bool = False, bar_y: float | None = None) -> Act | Block | None:
-    """看着读到的字决定点哪里。items = 文字识别的结果（1280×720 坐标）；dialog = 画面上有蓝色标题栏的对话框；
-    recovering = 正在从游戏外面往迷宫走；poke_ok = 现在可以“点一下画面中间”；bar_y = 最上面那个对话框标题栏的 y。拿不准返回 None。
+    from .ui_goal import GoalKind, TaskGoal, decide_for_goal
+    goal = TaskGoal(GoalKind.RECOVER_TO_LAB if recovering else GoalKind.PROGRESS_RUN)
+    return decide_for_goal(items, dialog, goal, poke_ok, generic_ok, bar_y)
 
-    对话框一个压一个的时候（比如在「公会选择确认」上点「出发」弹出“连接出错”），底下那个对话框的字照样读得到——
-    它写着“将消耗 1 张迷宫通行证”，它的「取消」按钮也还看得见。所以给了 bar_y 就只看最上面这个对话框自己的范围：
-    游戏里的对话框上下居中（7 张真机截图量过，下沿正好在 720 − bar_y），范围取 bar_y ～ 720 − bar_y，左右不限。
-    “密码、验证码、支付”这几个字不受这个范围限制，整个画面上有就停。"""
-    faint = guard_text(items)                                                        # 找“不许碰”的字：读得没把握的也算数，宁可多停（导航那一排除外）
-    for w in BLOCK:
-        if w in faint:
-            return Block(f"画面上有「{w}」两个字")
-    if dialog and bar_y is not None:                                                 # 只留最上面这个对话框范围里的字
-        top, bottom = float(bar_y) - DIALOG_PAD, NORM_H - float(bar_y) + DIALOG_PAD
-        items = [i for i in items if top <= i[1][1] + i[1][3] / 2.0 <= bottom]
-        faint = guard_text(items)
-    texts = [(_clean(t), b) for t, b, s in items if s >= 0.5 and _clean(t)]          # 找按钮、找“这是什么弹窗”的线索：只信读得有把握的
+
+def _outside(items, recovering, poke_ok):
+    faint = guard_text(items)
+    texts = [(_clean(t), b) for t, b, score in items if score >= 0.5]
     joined = "".join(t for t, _ in texts)
-    if dialog:
-        if any(w in faint for w in MAINT_WORDS) and _find(texts, ("关闭",)) is None:
-            return Block("游戏在维护（对话框里写着维护）")
-        if ("下载" in faint or "更新客户端" in faint or "版本更新" in faint) and not any(w in faint for w in PAY_WORDS if w != "消耗"):
-            # 写着“下载”的对话框（“消耗流量”里的“消耗”不算要花东西）。两种：去应用商店更新客户端——出了游戏，停下；进游戏前下一点数据——必经的一步，点「确认」
-            if any(w in faint for w in CLIENT_CUES):
-                return Block("游戏要更新客户端（要去应用商店下载新版本）")
-            b = _find(texts, RETRY) if any(w in joined for w in NET_CUES) else None
-            if b is not None:                            # 下载到一半出错了
-                return Act("retry", "重试（下载 / 连接出错）", _pad(b))
-            if recovering and "下载" in joined and any(w in joined.upper() for w in DOWNLOAD_CUES):
-                b = _find(texts, ("确认", "确定", "OK")) or _find(texts, ("下载", "开始下载"), exact=True)
-                if b is not None:                        # 之后的下载进度条当成加载来等
-                    return Act("download", "确认（进游戏前要下载一点数据）", _pad(b))
-            return None
-        if any(w in faint for w in PAY_WORDS):          # 计划里定的：付费确认一律取消或停下。走回迷宫的路上点「取消」/「关闭」，平时停下交给你
-            b = _find(texts, ("取消", "关闭")) if recovering else None
-            return Act("cancel", "取消（像是要花宝石 / 买东西的确认，一律不点「确认」）", _pad(b)) if b is not None else None
-        if "日期" in joined and "变更" in joined:
-            b = _find(texts, OKAY)
-            if b is not None:
-                return Act("daychange", "确认（日期变更：游戏会回到标题画面）", _pad(b))
-        if any(w in joined for w in NET_CUES):
-            b = _find(texts, RETRY)
-            if b is not None:
-                return Act("retry", "重试（连接出错）", _pad(b))
-            b = _find(texts, OKAY)
-            if b is not None:
-                return Act("neterr", "确认（连接出错：可能会回到标题画面）", _pad(b))
-        if recovering and any(w in joined for w in RESUME_CUES):
-            b = _find(texts, ("继续", "再开") + OKAY)
-            if b is not None:                            # 回到迷宫时游戏问“有一局还没打完，要不要接着打”：接着打
-                return Act("resume", "确认（接着打没打完的那一局）", _pad(b))
-        # 不认识的对话框（计划里定的：公告、推销这类“只关不点”）：有「关闭」就关掉；只有一个「确认」、没有「取消」的提示框，点那个唯一的按钮。
-        # 往回走的路上马上处理；平时（一局里面）要等它稳稳地停了一会儿才动（generic_ok），次数有上限，每次都存原图
-        if recovering or generic_ok:
-            b = _find(texts, ("关闭",))
-            if b is not None:
-                return Act("close", "关闭（不认识的弹窗，只关不点）", _pad(b))
-            b = _find(texts, ("跳过",))
-            if b is not None:
-                return Act("skip", "跳过", _pad(b))
-            b = _find(texts, OKAY)
-            if b is not None and _find(texts, ("取消", "否", "不了", "返回")) is None:
-                return Act("info", "确认（只有这一个按钮的提示框）", _pad(b))
-        return None
     if any(c in joined.upper() for c in TITLE_CUES):
         return Act("title", "点一下画面中间（标题画面，进游戏）", CENTER)
     if not recovering:
@@ -267,12 +213,13 @@ class Recovery:
     def try_fix(self, seen: Any, waited: float) -> bool:
         """seen = 认不出的那张画面；waited = 已经连续认不出多少秒。点了一下返回 True。"""
         from .runner import Halt
-        if not self.on or waited < ACT_GAP:
+        from .ui_goal import GoalKind, TaskGoal, decide_for_goal
+        dialog = getattr(seen.res, "bar_y", None) is not None
+        if not self.on or waited < (0.8 if dialog else ACT_GAP) or getattr(seen.res, "busy", False):
             return False
         now = time.time()
         if now - self.last_act < ACT_GAP:
             return False
-        dialog = seen.res.bar_y is not None
         items = read_screen(seen.img)
         if items is None:                            # 看不见字：不点。正在往回走的话连着几次都看不见就停下说明
             self.blind += 1
@@ -286,7 +233,18 @@ class Recovery:
         gap = POKE_GAPS[min(self.pokes, len(POKE_GAPS) - 1)]
         poke_ok = self.recovering and self.pokes < MAX_POKES and now - self.last_poke >= gap and waited >= min(gap, 3.0)
         generic_ok = dialog and waited >= GENERIC_AFTER and self.generic < GENERIC_MAX
-        act = decide(items, dialog, self.recovering, poke_ok, generic_ok, bar_y=seen.res.bar_y if dialog else None)
+        goal = getattr(self.r, "goal", None)
+        if self.recovering:
+            goal = TaskGoal(GoalKind.REJOIN_RUN)
+        elif not isinstance(goal, TaskGoal):
+            goal = TaskGoal(GoalKind.PROGRESS_RUN)
+        act = decide_for_goal(items, dialog, goal, poke_ok, generic_ok, seen.res.bar_y if dialog else None)
+        # 退票只能由 Walk 核对请求、进度和手动接管后执行。
+        if isinstance(act, Act) and act.kind in ("choose", "confirm"):
+            return False
+        if waited < ACT_GAP and not isinstance(act, Block) and (
+                act is None or act.kind not in ("daychange", "retry", "neterr")):
+            return False
         if isinstance(act, Act) and act.kind in ("nav", "lab"):
             self.nav_streak += 1                     # 连着点「冒险」/「黎明界迷宫」都没走掉：上面多半盖着没有「关闭」的东西（登录奖励之类），改成点一下把它翻过去
             if self.nav_streak > 2 and poke_ok and not any(w in guard_text(items) for w in NO_POKE):
@@ -328,6 +286,8 @@ class Recovery:
             shot = self.r.log.shot(seen.img, "unknown_dialog", png=True)      # 留一张原图：以后照着它把这个弹窗正式认下来
             self.r.log.say(f"      出来一个不认识的对话框（读到的字：{'、'.join(texts[:8])}）：{act.label}。截图存了（{shot}），这是这次运行里的第 {self.generic} 个。")
         self.r.log.event("afk", what=act.kind, label=act.label, dialog=dialog, texts=texts, waited=round(waited, 1))
+        if dialog:
+            seen.overlay_action = act
         res = self.r.tap(seen, act.box, act.label)
         self.last_act = time.time()
         if res == "tapped":
@@ -349,11 +309,16 @@ class Recovery:
             return False
         texts = [(_clean(t), b) for t, b, s in items if s >= 0.5 and _clean(t)]
         joined = guard_text(items)                                                   # 读得没把握的字也算数；最下面那排导航（里面有「扭蛋」）不算
-        if any(w in joined for w in BLOCK) or any(w in joined for w in PAY_WORDS):
-            return False                             # 有登录、付费这类字：不碰，让外面照旧“点了几次没反应”停下
-        b = _find(texts, ("关闭", "跳过"))
-        if b is not None:
-            box, label = _pad(b), "关闭 / 跳过（盖在页面上的弹窗）"
+        from .ui_goal import parse_top_dialog
+        bar = getattr(seen.res, "bar_y", None)
+        view = parse_top_dialog(items, bar)
+        if view.has_block_risk or view.has_pay_risk or view.overlay_kind in ("maint", "client_update"):
+            return False
+        if bar is not None:
+            return self.try_fix(seen, ACT_GAP)
+        button = view.button("retry") if view.overlay_kind == "net_retry" else view.button("close", "skip")
+        if button:
+            box, label = button.box, button.text + "（盖在页面上的弹窗）"
         elif self.pokes < MAX_POKES:
             box = poke_box(joined, getattr(seen, "page", ""))
             label = ("点一下左边的立绘" if box is QUIET_SPOT else "点一下画面中间") + "（页面上像是盖着东西）"

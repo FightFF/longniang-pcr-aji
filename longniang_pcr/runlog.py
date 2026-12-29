@@ -73,6 +73,7 @@ class RunLog:
             _unlink(_run_lock_path(self.dir))
             raise
         self.echo = echo
+        self.recent: dict[str, dict[str, Any]] = {}
         self.brief = False                           # 窗口里只写干了什么（2026-11-24 晚用户要的：不用写到点击坐标这么细）；log.txt 和 events.jsonl 照旧写全
         self.t0 = time.time()
         self._ring: collections.deque[tuple[float, np.ndarray]] = collections.deque(maxlen=6)
@@ -90,12 +91,21 @@ class RunLog:
 
     def did(self, text: str) -> None:
         """brief 打开时在窗口里写一行“干了什么”（比如 队伍编组：点「战斗开始」）。不进 log.txt——那里有同一下的细节行。"""
-        if self.echo and self.brief:
+        if self.echo and self.brief and not text.strip().startswith((
+                "队伍编组：点「名单页签", "队伍编组：点「上场", "队伍编组：点「下场",
+                "队伍编组：点「成员栏下场", "队伍编组：名单往")):
             print(text, flush=True)
 
     def event(self, kind: str, /, **data: Any) -> None:
         rec = {"t": round(time.time() - self.t0, 3), "kind": kind}
         rec.update(data)
+        # 每种只保留最后一条，停机时无需回读整夜的日志。
+        if kind in ("see", "tap", "swipe", "combined_skip", "combined_relay_skip",
+                    "enemy_task_retry", "enemy_task_conflict", "model_replan", "page_stall", "collection_return"):
+            self.recent["action" if kind in ("tap", "swipe") else kind] = rec
+        elif kind == "battle_start":
+            for key in ("combined_skip", "combined_relay_skip", "enemy_task_retry", "enemy_task_conflict", "model_replan"):
+                self.recent.pop(key, None)
         self._ev.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
         self._ev.flush()
 
@@ -139,7 +149,7 @@ class RunLog:
         self.say(f"\n  × 工具自己出错了：{type(exc).__name__}: {exc}")
         self.say("  这是程序的毛病，不是你操作的问题。游戏停在当前画面，没有继续点。")
         for line in tb.rstrip().splitlines():
-            self.say("    " + line)
+            self.say("    " + line, detail=True)
         try:
             self.event("crash", error=f"{type(exc).__name__}: {exc}", trace=tb, **extra)
             self.dump_recent("crash")
