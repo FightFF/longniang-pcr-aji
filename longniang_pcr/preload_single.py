@@ -2,6 +2,75 @@
 import numpy as np
 
 
+def _growth_scales(growth, units):
+    """Recover shared multipliers from the frozen anchor pages, without copying NPC stats."""
+    scales = {}
+    for page, anchor in growth.anchors.items():
+        attacks = growth.terms(anchor)[3]
+        for uid, (element, role, lane, raw) in growth.actors.items():
+            row = units[uid]["profiles"]["npc"][page][0]
+            for i, column in enumerate((10, 11, 13, 12, 14)):
+                value = raw["npc"][i]
+                if not value:
+                    continue
+                key = (page, i, element, role if i in (0, lane, 3, 4) else None)
+                rate = round((row[column] - (attacks[element] if i == lane else 0)) / value, 8)
+                if rate <= 0 or scales.setdefault(key, rate) != rate:
+                    raise ValueError("冻结面板的成长倍率不一致")
+    return scales
+
+
+def _opening_stats(growth, uid, pages, scales):
+    element, role, lane, _ = growth.actors[uid]
+    results = set()
+    for page, anchor in growth.anchors.items():
+        attack = growth.terms(anchor)[3][element]
+        raw = []
+        for i, column in enumerate((10, 11, 13, 12, 14)):
+            key = (page, i, element, role if i in (0, lane, 3, 4) else None)
+            value = pages[page][0][column] - (attack if i == lane else 0)
+            stat = value / scales[key] if value else 0
+            if stat < 0 or abs(stat - round(stat)) > 1e-5:
+                raise ValueError("持有面板无法还原成长基础值")
+            raw.append(round(stat))
+        results.add(tuple(raw))
+    if len(results) != 1:
+        raise ValueError("持有面板跨成长页不一致")
+    return list(results.pop())
+
+
+def _bind_owned(model, units, front, single):
+    """Install unique non-loan fingerprints as estimates, never exact scan matches."""
+    scales = _growth_scales(model.growth, units)
+    restored = {}
+    for uid, info in units.items():
+        profiles = info["profiles"]
+        if "account" in profiles:
+            continue
+        candidates = [k for k, pages in profiles.items()
+                      if len(k) == 64 and pages["account"][0][6] == 0]
+        if len(candidates) != 1:
+            continue
+        key, = candidates
+        src, dst = uid + "/" + key, uid + "/account"
+        book = model.forecast.cards.book
+        if (src not in front or src not in book or uid + "/reference" not in model.forecast.v5.measured
+                or (single and src not in model._single_profiles)):
+            continue
+        try:
+            raw = _opening_stats(model.growth, uid, profiles[key], scales)
+        except (KeyError, ValueError):
+            continue
+        profiles["account"] = profiles[key]
+        model.growth.actors[uid][3]["account"] = raw
+        book[dst] = book[src]
+        front[dst] = front[src]
+        if single:
+            model._single_profiles[dst] = model._single_profiles[src]
+        restored[uid] = key
+    return restored
+
+
 def capture(data, uid, profile, player, source, equipped, exceeded, error):
     entry = data["cards"][str(uid)]
     if not player or source.get("ownership") != ("owned" if profile == "account" else "npc"):
@@ -54,6 +123,7 @@ def bind(model, data, error, *, pair_front=None):
     blocked=set(data["blocked"])
     base=model.forecast.baseline.data
     front = model._front.profiles if pair_front is None else pair_front
+    model.owned_references = _bind_owned(model, base["units"], front, pair_front is None)
     active={}
     bank={}
     for u,item in {**cards, **future}.items():

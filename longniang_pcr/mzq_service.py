@@ -392,6 +392,8 @@ class MzqService:
 
     def _official_rf_resources(self, server, databases, exe_hash):
         executable = "PCRCalculatorServer.exe"
+        # The official server can download a new database while starting.
+        databases = set(databases).union(server.glob("*.db"))
         required = {executable, *(db.name for db in databases)}
         try:
             optional = self._rf_resource_names(self.settings) | {

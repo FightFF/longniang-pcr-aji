@@ -87,8 +87,16 @@ def tag_scoring_plan(root: Path) -> list[tuple[Path, str, int, int]]:
         (paths.tag_scoring_runs_dir(root), "测试分支的运行记录和截图"),
         (paths.tag_scoring_data_dir(root), "测试分支的战斗学习和刷取账本"),
     )
-    return [(path, label, *measure(path)) for path, label in targets
-            if path.is_dir() and path.resolve() == path]
+    todo = []
+    for path, label in targets:
+        try:
+            path.stat()
+        except FileNotFoundError:
+            continue
+        if not path.is_dir() or path.resolve(strict=True) != path:
+            raise OSError(f"记录目录异常或指向其他位置，已跳过清除 {path}")
+        todo.append((path, label, *measure(path)))
+    return todo
 
 
 def settings_changed(root: Path) -> bool:
@@ -157,10 +165,14 @@ def run(args: list[str], root: Path = ROOT, rt: Path | None = None, ask: Callabl
     if not (root / "tools" / "menu.py").is_file() or not (root / "longniang_pcr" / "__init__.py").is_file():
         say(f"  × {root} 看着不像龙娘pcr的文件夹（里面没有 tools/menu.py），什么都没动。")
         return 1
-    todo = tag_scoring_plan(root) if tag_scoring else plan(root, rt)
+    try:
+        todo = tag_scoring_plan(root) if tag_scoring else plan(root, rt)
+    except OSError as exc:
+        say(f"  × 无法检查记录目录，未清除。{exc}")
+        return 1
     reset_settings = not tag_scoring and settings_changed(root)
     if not todo and not reset_settings:
-        say("  已经是刚下载时的样子了，没有要清的。")
+        say("  没有需要清除的测试分支记录。" if tag_scoring else "  已经是刚下载时的样子了，没有要清的。")
         return 0
     say("  会清掉这些（清掉以后找不回来）：")
     for p, what, n, size in todo:
@@ -168,8 +180,22 @@ def run(args: list[str], root: Path = ROOT, rt: Path | None = None, ask: Callabl
     if reset_settings:
         say(f"    · 设置改回默认：{root.joinpath(*SETTINGS.split('/'))}")
     say("  保留原运行记录、原学习数据、角色扫描和设置。" if tag_scoring else "  不动的：程序本身、Python 运行环境。")
-    if "--yes" not in args and not ask("  确定要重置吗？"):
+    if "--yes" not in args and not ask("  确定清除测试分支记录吗？" if tag_scoring else "  确定要重置吗？"):
         say("  没有重置，什么都没动。")
+        return 0
+    if tag_scoring:
+        try:
+            for path, _, _, _ in todo:
+                if path.resolve(strict=True) != path:
+                    raise OSError(f"记录目录已变化 {path}")
+                shutil.rmtree(path)
+            remaining = tag_scoring_plan(root)
+            if remaining:
+                raise OSError(f"仍有记录目录 {remaining[0][0]}")
+        except OSError as exc:
+            say(f"  × 测试分支记录未清完，请检查文件占用和权限后重试。{exc}")
+            return 1
+        say("  测试分支记录已清除。")
         return 0
     left: list[Path] = []
     for p, _what, _n, _size in todo:
@@ -185,9 +211,6 @@ def run(args: list[str], root: Path = ROOT, rt: Path | None = None, ask: Callabl
     if left:
         say(f"  有 {len(left)} 个文件正被开着、删不掉，已经把里面清空了（比如界面自己的日志）。")
     say("")
-    if tag_scoring:
-        say("  重置好了：测试分支记录已清除。")
-        return 0
     say("  重置好了：运行记录、学到的东西、设置都回到刚下载时的样子。")
     if os.environ.get("LNPCR_GUI") == "1":
         say("  界面马上自己重新打开，「首次设置」会重新出现。")

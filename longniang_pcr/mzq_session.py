@@ -31,6 +31,29 @@ def revision(config):
     return raw, stamps
 
 
+def _after_start(config, before, worker):
+    after = revision(config)
+    if before == after:
+        return after
+    raw, original = before
+    current = after[1]
+    if raw != after[0]:
+        raise mzq.MzqError("自检期间 MZQ 配置已变化，请重试")
+    changed = [p.name for p, stamp in original.items() if current.get(p) != stamp]
+    if changed:
+        raise mzq.MzqError("自检期间已有资源被修改或移除：" + "、".join(sorted(changed)[:4]))
+    cfg = json.loads(raw)
+    server = config.parent / cfg.get("server_dir", ".")
+    # Only accept new files already fingerprinted by this official worker.
+    # Recheck their digest before adopting the post-start revision.
+    for path in current.keys() - original.keys():
+        name = path.relative_to(server).as_posix()
+        if ("files" in cfg or not (worker.bundled or cfg.get("official") is True)
+                or worker._rf_resources.get(name) != mzq._file_sha256(path)):
+            raise mzq.MzqError(f"自检期间新增未核验资源：{name}，请重试")
+    return after
+
+
 class Session:
     def __init__(self, root, note):
         self.root = root
@@ -67,8 +90,9 @@ class Session:
                 worker.ensure_ready()
             finally:
                 self.starting = None
-            if self.closed.is_set() or current != revision(config):
-                raise mzq.MzqError("客户端正在关闭或自检期间资源发生变化")
+            if self.closed.is_set():
+                raise mzq.MzqError("客户端正在关闭")
+            self.workers[config] = (worker, _after_start(config, current, worker))
             return worker, False
         except Exception:
             if old := self.workers.pop(config, None):
@@ -107,6 +131,12 @@ class Session:
                 message = f"MZQ 后台自检失败，启用时将重新检查：{exc}"
             if not self.closed.is_set():
                 self.note(message)
+                try:
+                    log = self.root / "logs" / "mzq-selfcheck.log"
+                    log.parent.mkdir(parents=True, exist_ok=True)
+                    log.write_text(time.strftime("%Y-%m-%d %H:%M:%S ") + message, encoding="utf-8")
+                except OSError:
+                    pass
         threading.Thread(target=run, name="gui-mzq-warm", daemon=True).start()
 
     def close(self):

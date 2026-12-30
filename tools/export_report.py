@@ -134,6 +134,11 @@ def build(root: Path | None = None, out: Path | None = None, runs: int = RUNS, m
     used, skipped, counts = 0.0, 0, {"runs": 0, "shots": 0, "files": 0}
     run_root = paths.tag_scoring_runs_dir(root)
     run_dirs = sorted([p for p in run_root.iterdir() if p.is_dir()], key=lambda p: p.name)[-runs:] if run_root.is_dir() else []
+    scans = root / "logs" / "runs"
+    if scans.is_dir():
+        scan_dirs = sorted(p for p in scans.iterdir() if p.is_dir() and
+                           p.name.endswith(("_account_growth", "_roster")))
+        run_dirs = sorted(run_dirs + scan_dirs[-3:], key=lambda p: p.name)
     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as z:
         def add(p: Path, arc: str) -> None:
             try:
@@ -159,11 +164,16 @@ def build(root: Path | None = None, out: Path | None = None, runs: int = RUNS, m
             add(shot, f"runs/{rd.name}/shots/{shot.name}")
             used += size
             counts["shots"] += 1
-        gui_log = run_root.parent / "gui.log"
-        if gui_log.is_file():
+        logs = [run_root.parent / "gui.log", root / "logs" / "mzq-selfcheck.log"]
+        for folder in (paths.mzq_dir() / "server", paths.mzq_dir()):
+            if (folder / "mzq-download.log").is_file():
+                logs.append(folder / "mzq-download.log")
+                break
+        for log in logs:
             try:
-                data = gui_log.read_bytes()[-200_000:]
-                z.writestr("gui.log", data)
+                with log.open("rb") as stream:
+                    stream.seek(max(0, log.stat().st_size - 200_000))
+                    z.writestr(log.name, stream.read(200_000))
             except OSError:
                 pass
         if (root / "config" / "settings.json").is_file():

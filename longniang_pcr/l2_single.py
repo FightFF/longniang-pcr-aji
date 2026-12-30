@@ -16,6 +16,7 @@ def encode(bank, st, area, kind, teams, raw, first, targets):
         k=u+'/'+p
         if u in st.get('unit_versions', {}):return u+'/'+st['unit_versions'][u]
         if u not in targets:return k
+        if p not in eq.get(u,{}) and k in bank and k+'/new' not in bank:return k
         stage=eq.get(u,{}).get(p,'new')
         return k+'/'+stage+('/top' if u in top and p=='account' else '')
     keys=[(u,p) for u,p in st['roster']]
@@ -70,8 +71,17 @@ def install(model, path, preload):
     targets=set(preload['cards'])
     with ZipFile(path) as archive:
         bank=json.loads(archive.read('l1_projection.json'))
+        # Use the original sparse values. Runtime float32 arrays use NaN for
+        # missing measurements and cannot reproduce the frozen L2 columns.
+        measured=json.loads(archive.read('forecast/measured-cards.json'))
         with np.load(BytesIO(archive.read('rank82.npz')),allow_pickle=False) as data:
             heads={h:tuple(data[h+str(i)]for i in range(5))for h in sorted(set(n[0]for n in data.files))}
+    for uid in model.owned_references:
+        key = uid + "/account"
+        panel = model.forecast.baseline.data["units"][uid]["profiles"]["account"]
+        row = measured["cards"][uid + "/reference"]
+        bank[key] = project(panel, model.forecast.cards.book[key],
+                            [row.get(k) for k in measured["columns"]], [0] * 5)
     from .unit_preload import cards
     for u, rule in cards().items():
         for key, row in rule["variants"].items():

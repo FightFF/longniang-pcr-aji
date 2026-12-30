@@ -1,4 +1,4 @@
-"""CN Alpha tree. Only lit nodes have validated visual samples."""
+"""CN Alpha tree. Track positive evidence for lit and dim nodes separately."""
 import cv2
 import numpy as np
 
@@ -39,9 +39,11 @@ def frame(img):
     if len(knobs) != 1:
         return None
     left,sy = map(int,knobs[0])
-    gold = cv2.inRange(hsv,(10,170,130),(32,255,255))
+    # Both lit and dim junctions fix the grid. A lock overlaps the upper
+    # left corner of a dim hexagon, shifting its bounding centre slightly.
+    gold = cv2.inRange(hsv,(8,100,50),(35,255,255))
     anchors = [(int(x+w//2),int(y+h//2)) for x,y,w,h,a in cv2.connectedComponentsWithStats(gold)[2][1:]
-               if 110 <= w <= 130 and 123 <= h <= 144 and 280 <= y <= 314 and a > 4500]
+               if 110 <= w <= 139 and 123 <= h <= 148 and 280 <= y <= 314 and a > 4500]
     if not anchors:
         return None
     # Slider position disambiguates repeating groups. Refine the grid against gold junctions.
@@ -51,7 +53,7 @@ def frame(img):
         return None
     x0 = round(sum(xs)/len(xs))
     cy = round(sum(y for x,y in anchors)/len(anchors))
-    seen = set()
+    seen, dim = set(), set()
     for col in range(17):
         x = x0+190*col
         if not 60 <= x <= 1300:
@@ -59,7 +61,13 @@ def frame(img):
         base = 1+10*(col//4)
         if col%4 == 0:
             if any(abs(x-u)<12 and abs(cy-v)<8 for u,v in anchors):
-                seen.add(base)
+                centre = hsv[cy-50:cy+50,x-50:x+50]
+                bright = cv2.inRange(centre,(8,140,200),(35,255,255)).mean()
+                white = cv2.inRange(centre,(0,0,205),(180,90,255)).mean()
+                if bright > 32 and white > 10:
+                    seen.add(base)
+                elif bright < 15 and white < 10 and np.median(centre[:,:,2]) < 165:
+                    dim.add(base)
             continue
         for side in (-1,0,1):
             if side == 1 and x > 1040:
@@ -70,7 +78,20 @@ def frame(img):
             cyan = cv2.inRange(patch,(90,125,190),(111,255,255))
             if violet.mean()>63 and cyan.mean()>39:
                 seen.add(base+3*(col%4-1)+2-side)
-    return (left,sy,seen) if len(seen)>=4 else None
+            elif (violet.mean()>63 and cyan.mean()<12 and
+                  cv2.inRange(patch,(92,90,60),(115,255,180)).mean()>38):
+                dim.add(base+3*(col%4-1)+2-side)
+    return (left,sy,seen,dim) if len(seen)+len(dim)>=4 else None
+
+
+def resolve_nodes(seen, dim):
+    if seen & dim:
+        raise ValueError("阿尔法节点前后识别冲突，已保留原档")
+    # A dark prerequisite rules out downstream nodes. Never infer a lit
+    # node from a missing observation, even if a later node looks lit.
+    if set(alpha.next_nodes(sorted(seen))) - dim:
+        raise ValueError("阿尔法有可解锁节点未能确认亮暗，已保留原档")
+    return sorted(seen)
 
 
 def collect(root, flow):
@@ -87,30 +108,32 @@ def collect(root, flow):
         for _ in range(10):
             flow.human.wait(.24)
             now = frame(shot())
-            if now and last and abs(now[0]-last[0])<=2 and now[2]==last[2]:
+            if now and last and abs(now[0]-last[0])<=2 and now[2:]==last[2:]:
                 return now
             last = now
         raise ValueError("未能确认阿尔法页面、滑块和点亮节点，已保留原档")
     if lobby(shot()) and lobby(shot()):
         flow.human.tap((*point(1120,250),*point(60,20)), "打开阿尔法强化")
         flow.human.wait(.65)
-    left,sy,nodes = stable()
-    seen = set()
+    left,sy,nodes,off = stable()
+    seen, dim = set(), set()
     forward = left <= 310
     slider = True
     for _ in range(16):
         if left <= 310:
             forward = True
         if forward:
-            if seen and not seen.intersection(nodes):
+            if (seen or dim) and not (seen | dim).intersection(nodes | off):
                 raise ValueError("阿尔法相邻画面未重叠，已保留原档")
             seen.update(nodes)
-            flow.log.say(f"  阿尔法从左向右采集，已确认 {len(seen)}/41")
+            dim.update(off)
+            if seen & dim:
+                raise ValueError("阿尔法节点前后识别冲突，已保留原档")
+            flow.log.say(f"  阿尔法从左向右采集，确认点亮 {len(seen)}，未点亮 {len(dim)}")
             if left >= 865:
-                if seen != alpha.node_ids():
-                    raise ValueError("存在未点亮或未识别节点，已保留原档")
+                ids = resolve_nodes(seen, dim)
                 flow.stop.check()
-                return alpha.save(root,dict(ids=sorted(seen),version=version),scan=True)
+                return alpha.save(root,dict(ids=ids,version=version),scan=True)
         direction = 1 if forward else -1
         if slider:
             x,y = left+91,sy
@@ -120,7 +143,7 @@ def collect(root, flow):
             x,y,end = (920,278,360) if forward else (360,278,920)
         flow.human.swipe(point(x,y),point(end,y),duration=.55,hold_end=.2)
         old = left
-        left,sy,nodes = stable()
+        left,sy,nodes,off = stable()
         if (left-old)*direction < 8:
             if slider and abs(left-old)<8:
                 slider = False

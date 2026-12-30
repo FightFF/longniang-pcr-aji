@@ -251,6 +251,19 @@ MZQ_RELAY_DECISION_TIMEOUT = 120.0
 REWARD_DECISION_TIMEOUT = journey_combined.journey_mark.REWARD_TIMEOUT
 
 
+def auto_equip_disabled(img: np.ndarray) -> bool:
+    """全员借用时白底「自动装备」变灰。用同排「取消」排除整页变暗的过渡帧。"""
+    norm = to_norm(img)
+
+    def background(key: str) -> float:
+        x, y, w, h = BOX[key]
+        inner = norm[y + 6:y + h - 6, x + 15:x + w - 15]
+        return float(np.percentile(cv2.cvtColor(inner, cv2.COLOR_BGR2GRAY), 75))
+
+    cancel = background("equip.cancel")
+    return cancel >= 210 and cancel - background("equip.auto") >= 50
+
+
 def button_lit(img: np.ndarray, box: NBox) -> bool:
     """蓝色按钮现在能不能点。能点时是亮蓝底白字（这一块平均亮度 150 左右），灰掉时是暗蓝底暗字（95 左右）。"""
     x, y, w, h = (int(v) for v in box)
@@ -8251,16 +8264,16 @@ class Walk:
             elif page == "dlg_sort" and self.seen_pick3:
                 self._on_sort(s)
             elif page == "dlg_equip" and self.seen_pick3:
-                if not self.auto_done:
+                if not self.auto_done and not auto_equip_disabled(s.img):
                     self._tap_wait(s, BOX["equip.auto"], "自动装备")
-                elif button_lit(s.img, BOX["equip.ok"]):
+                elif self.auto_done and button_lit(s.img, BOX["equip.ok"]):
                     if r.tap(s, BOX["equip.ok"], "装备确定") != "changed":
                         self.equip_done = True
                         r.wait_leave(page)
                 else:
-                    # 自动装备的结果和现在穿的一样时，「装备确定」是灰的、点不动，只能点「取消」回去
-                    r.log.event("equip_unchanged")
-                    if r.tap(s, BOX["equip.cancel"], "取消（装备没有变化，「装备确定」是灰的）") != "changed":
+                    r.log.event("equip_unchanged" if self.auto_done else "equip_auto_disabled")
+                    reason = "装备没有变化" if self.auto_done else "自动装备不可用，跳过本队"
+                    if r.tap(s, BOX["equip.cancel"], f"取消（{reason}）") != "changed":
                         self.equip_done = True
                         r.wait_leave(page)
             elif page == "dlg_autoequip" and self.seen_pick3:

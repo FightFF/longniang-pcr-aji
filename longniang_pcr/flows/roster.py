@@ -206,11 +206,15 @@ class RosterScan:
         if page:
             data["element_visible_page"] = page
             self.log.event("growth_element_page", **page)
-        if tree and "element_nodes" in data:
+        if "element_nodes" in data:
             stage = growth.element_stage(data["element_nodes"])
             if stage:
-                location = self._element_skill_progress(tree[1], page, stage, active)
+                location = (self._element_skill_progress(tree[1], page, stage, active) if tree
+                            else growth.element_progress(stage, {})[0])
                 data["element_skill_progress"] = location
+                ranks = growth.element_node_levels(stage, location)
+                if ranks is not None:
+                    data["talent_skill_node_levels"] = {str(k): v for k, v in ranks.items()}
                 labels = []
                 for label, branch in zip(("左", "中", "右"), location["branches"].values()):
                     completed = branch["completed"]
@@ -222,8 +226,15 @@ class RosterScan:
                 merge = location["merge"]
                 anchor = f"第 {merge} 个合流点" if merge else "起点"
                 detail = "本页已点满" if location["page_complete"] else "，".join(labels)
+                if partial := location.get("merge_in_progress"):
+                    detail += f"，下一合流点 {partial['level']}/{partial['max']}"
                 self.log.say(f"  属性技能 第 {location['page']} 页 / {anchor} / {detail}")
                 self.log.event("growth_element_progress", **location)
+        if "talent_skill_node_levels" not in data:
+            self.log.event("element_scan_incomplete", count=data.pop("element_nodes", None),
+                           progress=data.pop("element_skill_progress", None))
+            self.log.say("  属性技能节点未核齐，保留上次属性树记录，请续扫强化。")
+            self.log.dump_recent("halt_element")
         self._tap((1092,92,70,16), "职能精通")
         if not self._until(lambda _img,norm: active(norm)==3):
             self._halt(self._shot(), "未确认职能精通页")
@@ -258,9 +269,13 @@ class RosterScan:
         data["mastery_slots"] = {key: dict(value) for key, value in previous.get("mastery_slots",{}).items()}
         for key, slots in roles.items():
             data["mastery_slots"].setdefault(key,{}).update(slots)
-        for key in ("element_nodes","master_nodes"):
-            if key not in data and key in previous:
-                data[key] = previous[key]
+        if "element_nodes" not in data:
+            for key in ("element_nodes", "element_skill_progress", "talent_skill_node_levels",
+                        "element_merge_estimate"):
+                if key in previous:
+                    data[key] = previous[key]
+        if "master_nodes" not in data and "master_nodes" in previous:
+            data["master_nodes"] = previous["master_nodes"]
         try:
             alpha.save_growth(path, previous, data)
         except ValueError as exc:
@@ -317,11 +332,13 @@ class RosterScan:
             if knob is None:
                 break
             new = growth.element_tree_ranks(frame, page, knob)
-            if not any(key in ranks and ranks[key] != value for key, value in new.items()):
-                proposed = {**ranks, **new}
-                measured, pending = growth.element_progress(stage, proposed)
-                if measured is not None:
-                    progress, targets, ranks = measured, pending, proposed
+            if any(key in ranks and ranks[key] != value for key, value in new.items()):
+                return dict(progress, verified=False)
+            proposed = {**ranks, **new}
+            measured, pending = growth.element_progress(stage, proposed)
+            if measured is None:
+                return dict(progress, verified=False)
+            progress, targets, ranks = measured, pending, proposed
             if not targets:
                 break
             destinations = [growth.element_scroll_target(row, knob) for row in dict.fromkeys(targets)]

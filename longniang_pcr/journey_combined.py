@@ -151,6 +151,8 @@ class CombinedPolicy:
         with ZipFile(path) as archive:
             self.reference = json.loads(archive.read("client-reference.json"))
             self._preload = json.loads(archive.read("client-preload.json"))
+        self._unmapped_owned = {uid for uid, labels in self.reference["players"].items()
+                                if set(labels.values()) == {"npc"}}
 
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="journey-l1l2")
         self._worker.submit(lambda: self._l1)
@@ -642,7 +644,7 @@ class CombinedPolicy:
                 roster.append((str(uid), label))
                 continue
             fallback = "npc" if loan else "account"
-            if fallback in labels.values():
+            if fallback in labels.values() or self._owned_reference(u, fallback):
                 roster.append((str(uid), fallback))
                 estimated.append(name)
                 if not loan and (values := journey_training.observed(player, sources.get(uid, {}))):
@@ -798,6 +800,10 @@ class CombinedPolicy:
                 return self._worker.submit(self._relay_retry, opening.state, team_count, tried)
         return self._worker.submit(self._nominate, opening.state, relay_count=team_count)
 
+    def _owned_reference(self, uid, label):
+        return (label == "account" and uid in getattr(self, "_unmapped_owned", ())
+                and uid in self._l1.owned_references)
+
     def reward_labels(self, advisor, owns, names, *, mods=None, versions=None):
         if advisor is None:
             raise Unavailable("账号成长资料尚未载入")
@@ -827,7 +833,8 @@ class CombinedPolicy:
                 excluded[name] = "缺少匹配的国服练度或借用确认"
             elif uid in self._preload["cards"] and not self._preload["cards"][uid]["slot"]:
                 labels[name] = (uid,label)
-            elif label not in self.reference["players"].get(uid, {}).values():
+            elif (label not in self.reference["players"].get(uid, {}).values()
+                  and not self._owned_reference(uid, label)):
                 excluded[name] = "缺少 L1 参考面板"
             else:
                 labels[name] = (uid, label)

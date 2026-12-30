@@ -21,6 +21,8 @@ from longniang_pcr.runner import Halt
 from longniang_pcr.stop import HotkeyWatcher, StopFlag, Stopped
 from longniang_pcr.vision.pages import PageBook
 
+ALPHA_INCOMPLETE = 3
+
 
 def book_path():
     return paths.PROJECT_ROOT / "data" / "learned" / "portraits.json"
@@ -178,7 +180,7 @@ def main() -> int:
             log.say(f"  本次已查看 {flow.count} 个角色，扫描中断。请检查当前画面和下方记录中的截图。")
         log.event("halt", why=str(e), read=flow.count)
         log.dump_recent("halt")
-        code = 1
+        code = ALPHA_INCOMPLETE if args.alpha_only else 1
     except KeyboardInterrupt:
         code = 1
         log.say("\n  已停止（Ctrl+C）。")

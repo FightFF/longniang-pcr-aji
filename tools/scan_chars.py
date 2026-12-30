@@ -81,6 +81,9 @@ def _alpha_stage(marker, *, navigate):
         code = 1
     if code:
         print("  前两阶段已保存。请打开迷宫首页或阿尔法页，选择「继续上次扫描」即可单独重试。")
+        if navigate and code == roster.ALPHA_INCOMPLETE:
+            print("  扫描练度完成，阿尔法强化未更新，已保留原档和续扫断点。")
+            return 0
     else:
         marker.write_bytes(b"")
     return code

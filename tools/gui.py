@@ -111,7 +111,8 @@ def build_cmd(key: str, items: dict[str, tuple], opts: dict[str, Any], python: s
             raise ValueError("无效更新版本")
         return [python, str(TOOLS / "update.py"), "--yes", "--target=" + tag]
     if key == RESET:
-        return [python, str(TOOLS / "reset.py"), "--tag-scoring"]
+        confirmed = ["--yes"] if opts.get("confirm_clear") is True else []
+        return [python, str(TOOLS / "reset.py"), "--tag-scoring", *confirmed]
     if key == EXPORT:
         return [python, str(TOOLS / "export_report.py")]
     if key == MZQ_IMPORT:
@@ -427,7 +428,8 @@ class Launcher:
         self.last = ""                      # 上一项是怎么结束的
         self.doing = ""                     # 最近打印的一行（界面最上面那一行显示的就是它）
         self.why = ""                       # 这一项里“停下了 / 已停止 / 出错”的那一行（结束以后显示）
-        self.restart = 0.0                  # 清除测试分支记录成功的时刻（0 = 没有）：界面该重新打开了
+        self.restart = 0.0
+        self.clear_revision = 0
         self.facts: dict[str, Any] = {}     # 这一项跑到哪了：档位、第几局、区域、输赢、重开几次、估分（界面上那排小标签）
         self.prefs_path = lock_path().parent / "gui_prefs.json"     # 上次在界面上选的公会、局数、开关：下次打开还是它
         self.notice_path = self.prefs_path.with_name("unit-notices.json")
@@ -543,8 +545,9 @@ class Launcher:
         self.note(f"—— {self.last} ——")
         installed = (job.key == UPGRADE and self.update_tag
                      and "v" + update.local_version(self.root) == self.update_tag)
-        if code == 0 and (installed or (job.key == RESET and self.facts.get("reset"))):
-            # 换上了新版本 / 重置好了：界面要重新打开才是新的
+        if job.key == RESET:
+            self.clear_revision += 1
+        if code == 0 and installed:
             self.restart = time.time()
 
     # ---- 启动 / 输入 / 停止 ----
@@ -785,6 +788,7 @@ class Launcher:
         asking = bool(run and tail.strip() and time.time() - self.tail_t > 0.5)        # 没换行的半行停住不动了：工具在等你回答
         return {"lines": lines, "from": start, "next": total, "tail": tail, "running": run, "facts": dict(self.facts),
                 "doing": (tail.strip() if asking else self.doing) if run else "", "asking": asking, "why": "" if run else self.why,
+                "clear_revision": self.clear_revision,
                 "name": job.name if job and run else "", "key": job.key if job and run else "",
                 "seconds": round(time.time() - job.started) if job and run else 0,
                 "stop_asked": bool(job and run and job.stop_asked), "last": self.last, "restart": bool(self.restart)}
@@ -1033,6 +1037,7 @@ details.runs{margin:2px 0 8px}details.runs>summary{cursor:pointer;font-size:12px
    <button type="button" class="ghost" data-key="mzq_import" onclick="run('mzq_import')">本地导入 MZQ</button>
    <button type="button" class="ghost" data-key="mzq_download" onclick="run('mzq_download')">下载官方 MZQ</button>
    <button type="button" class="ghost" data-key="mzq_download_db" onclick="run('mzq_download_db')">下载 MZQ 数据库</button>
+   <button type="button" class="ghost" onclick="openMzqFolder()">打开目录</button>
   </div>
  </details>
 </details></div><div id="right"><div id="log"></div></div></main>
@@ -1209,7 +1214,7 @@ function toggleOptionTip(e){
 const BRIEF = {       // 「其他」里的每一项：按钮右边一句话（细的写在鼠标停上去的提示里）
   '17': '联网刷新角色名单、属性和头像',
   '6': '导出阿吉魔改版排查包，包含运行记录、截图、设置和环境信息',
-  '8': '变回刚下载时的样子，首次设置重来',
+  '8': '清除本分支运行记录、截图和学习账本，保留练度和设置',
 };
 const scanChoices = {
   full: ['完整扫描'],
@@ -1282,6 +1287,12 @@ function showMzqStatus(){
   $('mzq-resource-status').textContent = mzqStatus.available
     ? '已就绪 · ' + mzqStatus.source + ' · ' + mzqStatus.dir
     : '未就绪 · ' + mzqStatus.reason;
+}
+async function openMzqFolder(){
+  try {
+    const r = await api('/api/mzq/open-folder', {});
+    if (!r.ok) await tellBox(r.msg);
+  } catch (e) { await tellBox('无法打开 MZQ 安装目录。'); }
 }
 async function refreshMzq(){
   try {
@@ -1417,12 +1428,16 @@ async function run(key, growthOnly = false, reparse = false, alphaOnly = false, 
       '\n安装目录：' + mzqStatus.target_dir + '\n\n确定导入吗？')) return;
   if (key === 'mzq_download'){
     const info = mzqStatus.download_info;
-    if (!await askBox('从官方发布页下载并安装 MZQ。\n\n来源仓库：' + info.repo + '（' + info.source_url + '）\n下载大小：' + info.approx_size +
-        '\n许可证：' + info.license_name + '\n安装目录：' + mzqStatus.target_dir + '\n\n确定下载吗？')) return;
+    if (!await askBox('先检查官方 MZQ 版本，已是最新版且文件齐全时跳过下载。\n\n来源仓库：' + info.repo + '（' + info.source_url + '）\n需要下载时：' + info.approx_size +
+        '\n许可证：' + info.license_name + '\n安装目录：' + mzqStatus.target_dir + '\n\n确定检查并按需安装吗？')) return;
   }
-  if (key === 'mzq_download_db' && !await askBox('需要已下载或导入官方 MZQ。缺少 rainbow.json 时会从 GitHub 下载，'
+  if (key === 'mzq_download_db' && !await askBox('需要已下载或导入官方 MZQ。若 rainbow.json 缺失、过小或为已知旧版，会从 GitHub 下载，'
       + '随后临时启动本地官方 MZQ 服务器下载国服 .db 数据库。\n\n确定下载吗？')) return;
   const opts = {}, it = find(key);
+  if (key === '8'){
+    if (!await askBox('确定清除测试分支的运行记录、截图、公会成绩和学习账本吗？\n清除后无法恢复。保留角色扫描、练度、设置和原分支记录。')) return;
+    opts.confirm_clear = true;
+  }
   if (key === '16' && scanMode) opts.scan_mode = scanMode;
   if (key === '16' && alphaOnly) opts.alpha_only = true;
   if (key === '16' && growthOnly) opts.growth_only = true;
@@ -1503,7 +1518,7 @@ async function exitAll(){
     button.disabled = gone;
   }
 }
-async function restartNow(){         // 清除测试分支记录成功：这个窗口关掉，后台会重新打开一个新的
+async function restartNow(){         // 安装更新后重新打开界面
   if (gone) return;
   gone = true;
   try { await api('/api/restart', {}); } catch (e) {}
@@ -1526,8 +1541,11 @@ function tbl(head, rows){
   return '<table class="st"><tr>' + head.map(h => '<th>' + esc(h) + '</th>').join('') + '</tr>' +
     rows.map(r => '<tr>' + r.map(c => '<td>' + esc(c === null || c === undefined ? '—' : c) + '</td>').join('') + '</tr>').join('') + '</table>';
 }
-async function loadStats(){          // 统计：各公会的成绩（在上）、运行记录。别的账（饰品、输出角色、打赢过的队）工具自己记着用，不往这里放
+let statsRequest = 0, clearRevision = 0;
+async function loadStats(){
+  const request = ++statsRequest;
   let s; try { s = await api('/api/stats'); } catch (e) { return; }
+  if (request !== statsRequest) return;
   let h = '';
   const g = (s.guilds || []).filter(r => r.scored);
   if (g.length) h += '<h4>各公会的成绩</h4>' +
@@ -1571,7 +1589,10 @@ async function poll(){
   drawChips(s.facts || {});
   const finishedMzq = checkMzqCompletion && mzqRefreshPending && !running;
   if (finishedMzq) mzqRefreshPending = false;
-  if ((wasRunning && !running) || s.lines.some(line => line.includes("✓ 打通了："))) loadStats();
+  if (s.clear_revision > clearRevision || (wasRunning && !running) || s.lines.some(line => line.includes("✓ 打通了："))) {
+    clearRevision = Math.max(clearRevision, s.clear_revision);
+    loadStats();
+  }
   if ((wasRunning && !running) || finishedMzq) { reloadMenu(); refreshUnits(); }
   wasRunning = running;
   setButtons();
@@ -1763,6 +1784,16 @@ class Server:
                         ok, msg = True, ""
                     except (ValueError, OSError) as exc:
                         ok, msg = False, f"无法保存通知设置：{exc}"
+                elif path == "/api/mzq/open-folder":
+                    folder = paths.mzq_dir()
+                    try:
+                        if not folder.is_dir():
+                            ok, msg = False, f"尚未创建安装目录，请先下载或导入 MZQ。\n{folder}"
+                        else:
+                            os.startfile(str(folder.resolve()))
+                            ok, msg = True, ""
+                    except OSError as exc:
+                        ok, msg = False, f"无法打开目录 {folder}：{exc}"
                 elif path == "/api/run":
                     ok, msg = la.start(str(body.get("key", "")), body.get("opts") if isinstance(body.get("opts"), dict) else {})
                 elif path == "/api/input":

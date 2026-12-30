@@ -297,14 +297,13 @@ class MZQInputs:
         through = (growth.get("element_merge_estimate") or {}).get("completed_through")
         progress = growth.get("element_skill_progress") or {}
         if explicit is not None:
-            talent_nodes = {}
-            for key, value in explicit.items():
-                node = _integer(int(key), "account.talent_skill_node_levels", 1)
-                if node not in nodes:
-                    raise MZQInputError("account.talent_skill_node_levels", f"未知国服节点 {node}")
-                talent_nodes[node] = _integer(value, f"account.talent_skill_node_levels.{node}", 0, nodes[node])
-            if type(completed) is int and completed != sum(bool(level) for level in talent_nodes.values()):
-                raise MZQInputError("account.talent_skill_node_levels", "节点数与扫描总量冲突")
+            from .knight import node_levels
+            try:
+                talent_nodes = node_levels(growth)
+            except ValueError as exc:
+                raise MZQInputError("account.talent_skill_node_levels", str(exc)) from exc
+            if talent_nodes is None or any(level > nodes.get(node, 0) for node, level in talent_nodes.items()):
+                raise MZQInputError("account.talent_skill_node_levels", "属性技能节点与国服数据不匹配")
         elif ((completed in (None, len(nodes)) and through == len(nodes))
               or (completed == len(nodes) and progress.get("page") == 6
                   and progress.get("page_complete") is True)):
@@ -356,7 +355,7 @@ class MZQInputs:
             cards = roles.get(role) or {}
             card = cards.get(str(slot), cards.get(slot)) or {}
             field = f"account.mastery_slots.{role}.{slot}"
-            mastery[key] = [_integer(card.get("level"), field + ".level", 1, 30),
+            mastery[key] = [_integer(card.get("level"), field + ".level", 1, 5),
                             _integer(card.get("stars"), field + ".stars", 0, 5)]
         if len(mastery) != 32:
             raise MZQInputError("account.mastery_slots", "国服职能强化映射不完整")

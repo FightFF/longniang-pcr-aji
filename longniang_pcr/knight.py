@@ -19,6 +19,51 @@ def _data():
 
 
 @lru_cache(maxsize=1)
+def element_layout():
+    """CN node IDs are one-based, in page, row and left-to-right order."""
+    layout = {}
+    for page, (_, rows) in enumerate(_data()["element_tree"], 1):
+        for row, line in enumerate(rows, 1):
+            for lane, limit in enumerate(line):
+                if limit:
+                    layout[page, row, lane] = len(layout) + 1, limit
+    return layout
+
+
+def node_levels(scan):
+    """Validate a sparse tree, including split, join and page prerequisites."""
+    raw = scan.get("talent_skill_node_levels")
+    if not isinstance(raw, dict):
+        return None
+    levels = {}
+    for key, rank in raw.items():
+        if not str(key).isascii() or not str(key).isdecimal() or type(rank) is not int:
+            raise ValueError("属性技能编号或等级无效")
+        node = int(key)
+        if node in levels or not 1 <= node <= len(element_layout()):
+            raise ValueError("属性技能编号重复或越界")
+        levels[node] = rank
+    completed = 0
+    previous = [True] * 3
+    tree = _data()["element_tree"]
+    for (page, row, lane), (node, limit) in element_layout().items():
+        rank = levels.get(node, 0)
+        if not 0 <= rank <= limit:
+            raise ValueError(f"属性技能节点 {node} 等级越界")
+        # A centre-only row is the root or a three-way merge.
+        join = tree[page-1][1][row-1][0] == 0
+        if rank and not (all(previous) if join else previous[lane]):
+            raise ValueError(f"属性技能节点 {node} 缺少满级前置")
+        previous[lane] = rank == limit
+        if join:
+            previous = [rank == limit] * 3
+        completed += rank == limit
+    if scan.get("element_nodes", completed) != completed:
+        raise ValueError("已满级的属性技能节点数与任务进度冲突")
+    return {k: v for k, v in levels.items() if v}
+
+
+@lru_cache(maxsize=1)
 def limits():
     data = _data()
     rows = [0] * (max(page for page, *_ in data["element_skills"]) + 1)
@@ -112,8 +157,13 @@ def observed_settings(path):
     master = scan.get("master_nodes")
     if type(master) is int and 0 <= master <= cap["master_nodes"]:
         configured["master_nodes"] = master
-    # A partial tree can have points scattered across the page. Only replace
-    # the configured page when the scan proves all available nodes are complete.
+    try:
+        ranks = node_levels(scan)
+    except ValueError:
+        ranks = None
+    if ranks is not None:
+        configured["talent_skill_node_levels"] = ranks
+        configured.update(skill_page=0, skill_row=0)
     page, row = max((p, r) for p, r, *_ in _data()["element_skills"])
     measured = scan.get("element_skill_progress")
     legacy = scan.get("element_merge_estimate")
@@ -128,14 +178,23 @@ def bonuses(value):
     if not value:
         return {}
     p = profile(value)
-    return _bonuses(tuple(p["levels"].values()), p["skill_page"], p["skill_row"], p["master_nodes"])
+    ranks = value.get("talent_skill_node_levels") if isinstance(value, dict) else None
+    return _bonuses(tuple(p["levels"].values()), p["skill_page"], p["skill_row"], p["master_nodes"],
+                    tuple(sorted(ranks.items())) if ranks is not None else None)
 
 
 @lru_cache(maxsize=32)
-def _bonuses(levels, page, row, master_nodes):
+def _bonuses(levels, page, row, master_nodes, ranks=None):
     data = _data()
-    effects = [(stat, targets, amount) for p, r, stat, targets, amount in data["element_skills"]
-               if (p, r) <= (page, row)]
+    if ranks is None:
+        effects = [(stat, targets, amount) for p, r, stat, targets, amount in data["element_skills"]
+                   if (p, r) <= (page, row)]
+    else:
+        # CN per-rank effects are linear and the catalog stores the final value.
+        active = {int(node): level for node, level in ranks}
+        effects = [(stat, targets, amount * active[node] // limit)
+                   for (node, limit), (_, _, stat, targets, amount) in
+                   zip(element_layout().values(), data["element_skills"], strict=True) if node in active]
     effects.extend((stat, targets, amount) for node, stat, targets, amount in data["master_skills"]
                    if node <= master_nodes)
     result = {}

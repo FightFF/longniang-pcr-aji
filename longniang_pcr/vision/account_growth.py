@@ -168,7 +168,7 @@ def element_stage(count):
                 return page, merge, remaining, lanes
             remaining -= size + 1  # the three branches and their next merge
             start = end
-        if remaining == 0:
+        if remaining == 0 and page == len(knight._data()["element_tree"]):
             return page, len(merges), 0, [[], [], []]
     return None
 
@@ -179,6 +179,12 @@ def element_progress(stage, ranks):
     limits = []
     for lane, nodes in enumerate(lanes):
         lower, upper = 0, len(nodes)
+        if page == 1 and merge == 0:
+            # The very first centre node gates all three branches.
+            if count == 0:
+                upper = 0
+            elif lane == 1:
+                lower = 1
         for position, (row, maximum) in enumerate(nodes, 1):
             level = ranks.get((row, lane))
             if level is None:
@@ -204,9 +210,44 @@ def element_progress(stage, ranks):
             level = ranks.get((row, lane))
             if level:
                 branches[key]["in_progress"] = {"node": lo + 1, "level": level, "max": maximum}
-            elif level is None:
+            elif level is None and maximum > 1 and not (page == 1 and merge == count == 0 and lane != 1):
                 targets.append(row)
-    return {"page": page, "merge": merge, "page_complete": not any(lanes), "branches": branches}, targets
+    progress = {"page": page, "merge": merge, "page_complete": not any(lanes), "branches": branches}
+    if any(lanes) and count == sum(map(len, lanes)):
+        row = knight._data()["element_tree"][page-1][0][merge]
+        level = ranks.get((row, 1))
+        maximum = knight.element_layout()[page, row, 1][1]
+        if level is None:
+            targets.append(row)
+        elif level >= maximum:
+            return None, []
+        elif level:
+            progress["merge_in_progress"] = {"level": level, "max": maximum}
+    progress["verified"] = not targets
+    return progress, targets
+
+
+def element_node_levels(stage, progress):
+    """Expand only resolved lanes. Earlier pages and completed merges are prerequisites."""
+    if not progress or not progress.get("verified"):
+        return None
+    page, merge, count, lanes = stage
+    merges = knight._data()["element_tree"][page-1][0]
+    through = merges[merge-1] if merge else 0
+    layout = knight.element_layout()
+    result = {node: limit for (p, row, lane), (node, limit) in layout.items()
+              if (p, row) <= (page, through)}
+    completed = len(result) + count
+    for lane, nodes in enumerate(lanes):
+        branch = progress["branches"][ELEMENT_LANES[lane]]
+        for row, limit in nodes[:branch["completed"]]:
+            result[layout[page, row, lane][0]] = limit
+        if partial := branch.get("in_progress"):
+            row = nodes[branch["completed"]][0]
+            result[layout[page, row, lane][0]] = partial["level"]
+    if partial := progress.get("merge_in_progress"):
+        result[layout[page, merges[merge], 1][0]] = partial["level"]
+    return knight.node_levels(dict(talent_skill_node_levels=result, element_nodes=completed))
 
 
 def element_scroll_knob(norm):
@@ -263,7 +304,7 @@ def mastery_slots(img, norm):
             band = norm[bottom-5:bottom,x+offset-2:x+offset+3].astype(np.int16)
             b,g,r = np.moveaxis(band,-1,0)
             stars.append(bool(((r > 170) & (g > 108) & (r-b > 72)).mean() > .45))
-        if level is not None and 1 <= level <= 30 and stars == sorted(stars,reverse=True):
+        if level is not None and 1 <= level <= 5 and stars == sorted(stars,reverse=True):
             out[str(slot)] = {"level": level, "stars": sum(stars)}
     return out
 
