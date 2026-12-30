@@ -29,7 +29,7 @@ def book_path():
 def show(log: RunLog, chars: CH.CharBook) -> None:
     names = chars.names()
     st = chars.resolve_sightings()
-    log.say(f"  头像库里现在认得出 {len(names)} 个角色（全名）。「扫描角色」看到过 {st['total']} 张头像："
+    log.say(f"  头像库里现在认得出 {len(names)} 个角色（全名）。「扫描练度」看到过 {st['total']} 张头像："
             f"{st['named']} 张定下了全名，{st['split']} 张只知道本名，{st['unread']} 张名字没读出来。")
     if names:
         for i in range(0, len(names), 8):
@@ -42,6 +42,7 @@ def main() -> int:
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--list", action="store_true", help="只看头像库里已经认识哪些角色，不连模拟器")
     mode.add_argument("--alpha-only", action="store_true", help="只读阿尔法节点进度")
+    ap.add_argument("--from-growth", action="store_true", help="从公主骑士强化页导航到迷宫首页")
     mode.add_argument("--resume", action="store_true", help="继续上次角色扫描")
     mode.add_argument("--repair", action="store_true", help="补采未确认项")
     mode.add_argument("--growth-only", action="store_true", help="单独采集公主骑士强化信息")
@@ -67,7 +68,8 @@ def main() -> int:
         log.close()
         return 0
     if args.alpha_only:
-        log.say("  采集阿尔法，请停在黎明界迷宫首页或阿尔法页面。自动拖动查看，不解锁节点。")
+        log.say("  正从公主骑士强化页前往迷宫首页。" if args.from_growth else
+                "  采集阿尔法，请停在黎明界迷宫首页或阿尔法页面。自动拖动查看，不解锁节点。")
     elif args.growth_only:
         log.say("  单独采集强化：请在游戏里打开「角色一览」或「公主骑士强化」。")
     elif args.resume or args.repair:
@@ -97,7 +99,10 @@ def main() -> int:
             log.say("  " + chars.reset_note)
         log.say(f"  已有 {len(chars.sightings)} 张账号头像。扫描耗时取决于角色数量和模拟器响应速度。")
         log.say("  优先匹配头像，再结合本名、属性、职能和已确认的同名版本判断。")
-    if not args.alpha_only and not ocr.available():
+    if not account_only:
+        import cv2
+        cv2.setNumThreads(1)
+    if not args.alpha_only and not ocr.available(low_cpu=not account_only):
         log.say(f"  × 文字识别（OCR）没装好：{ocr.why_missing()}")
         log.close()
         return 1
@@ -129,6 +134,8 @@ def main() -> int:
     try:
         if args.alpha_only:
             from longniang_pcr.vision import alpha_scan
+            if args.from_growth:
+                flow.open_alpha_lobby()
             try:
                 result = alpha_scan.collect(paths.PROJECT_ROOT, flow)
             except ValueError as exc:

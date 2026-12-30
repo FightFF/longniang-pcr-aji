@@ -57,7 +57,7 @@ def reparse():
         print(f"  仍待确认 {len(remaining)} 张：{'、'.join(remaining)}")
         print("  可在「其他 → 更新角色资料」补充名单和头像。重新解析不会采集新的练度。")
     if book.scan.get("done") is False:
-        print("  原扫描未完成，重新解析不能补齐未扫描的角色。请在「其他 → 扫描角色」完成一轮扫描。")
+        print("  原扫描未完成，重新解析不能补齐未扫描的角色。请在「其他 → 扫描练度」完成一轮扫描。")
     return 0
 
 
@@ -68,20 +68,46 @@ def growth_complete(data):
             and set(coverage.get("node_counts") or []) == {"element_nodes", "master_nodes"})
 
 
+def _alpha_stage(marker, *, navigate):
+    marker.write_bytes(b"alpha")
+    print("  最后检查阿尔法强化，只查看节点，不解锁。")
+    sys.argv = [sys.argv[0], "--yes", "--alpha-only"]
+    if navigate:
+        sys.argv.append("--from-growth")
+    try:
+        code = roster.main()
+    except (Exception, KeyboardInterrupt) as exc:
+        print(f"  阿尔法检查中断（{exc}）。")
+        code = 1
+    if code:
+        print("  前两阶段已保存。请打开迷宫首页或阿尔法页，选择「继续上次扫描」即可单独重试。")
+    else:
+        marker.write_bytes(b"")
+    return code
+
+
 def main(*, growth_only: bool = False, no_growth: bool = False, resume: bool = False) -> int:
     console.setup()
     learned = paths.PROJECT_ROOT / "data" / "learned"
     marker = learned / "roster-growth.pending"
     growth_path = learned / "account_growth.json"
-    if resume and marker.is_file() and marker.read_bytes().strip() == b"growth":
+    full_scan = not growth_only
+    saved = marker.read_bytes().strip() if marker.is_file() else b""
+    stage = saved if resume else b""
+    if stage in (b"growth", b"growth-only", b"alpha"):
         portraits = learned / "portraits.json"
         scan = json.loads(portraits.read_bytes()).get("scan", {}) if portraits.is_file() else {}
         # 用户可能在旧练度断点之后主动开始了新一轮角色扫描。
-        if not scan.get("progress"):
+        if scan.get("progress"):
+            stage = b""
+        elif stage in (b"growth", b"growth-only"):
             growth_only = True
+            full_scan = stage == b"growth"
             print("  已找到练度断点，跳过角色扫描，直接采集公主骑士强化。")
     argv = sys.argv
     try:
+        if stage == b"alpha":
+            return _alpha_stage(marker, navigate=False)
         if not growth_only:
             sys.argv = [argv[0], "--yes"]
             if resume:
@@ -96,8 +122,10 @@ def main(*, growth_only: bool = False, no_growth: bool = False, resume: bool = F
         sys.argv = [argv[0], "--yes", "--growth-only"]
         try:
             learned.mkdir(parents=True, exist_ok=True)
-            if not marker.exists() or marker.read_bytes().strip() != b"growth":
-                marker.write_bytes(b"growth")
+            # 单项采集不能覆盖完整扫描留下的阿尔法断点。
+            pending = b"growth" if full_scan else (saved if saved in (b"growth", b"alpha") else b"growth-only")
+            if saved != pending:
+                marker.write_bytes(pending)
             previous = json.loads(growth_path.read_bytes()) if growth_path.is_file() else {}
             code = roster.main()
             if code == 0:
@@ -108,8 +136,8 @@ def main(*, growth_only: bool = False, no_growth: bool = False, resume: bool = F
                 elif not growth_complete(current):
                     print("  本次属性、职能卡或技能节点数未读齐，保留练度断点。")
                     code = 1
-                else:
-                    marker.write_bytes(b"")
+                elif not full_scan and pending != b"alpha":
+                    marker.write_bytes(b"alpha" if pending == b"growth" else b"")
         except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001
             print(f"  强化采集已中断或出错（{type(exc).__name__}：{exc}）。")
             code = 1
@@ -117,6 +145,8 @@ def main(*, growth_only: bool = False, no_growth: bool = False, resume: bool = F
             if not growth_only:
                 print("  角色名单已保存。")
             print("  账号强化未完成。请打开角色一览或公主骑士强化，点「继续上次扫描」或「其他 → 单独采集强化」。")
+        elif full_scan:
+            return _alpha_stage(marker, navigate=True)
         return code
     finally:
         sys.argv = argv
@@ -140,6 +170,9 @@ if __name__ == "__main__":
         console.setup()
         sys.argv = [sys.argv[0], "--yes", "--alpha-only"]
         code = roster.main()
+        marker = paths.PROJECT_ROOT / "data" / "learned" / "roster-growth.pending"
+        if code == 0 and marker.is_file() and marker.read_bytes().strip() == b"alpha":
+            marker.write_bytes(b"")
     elif args.reparse:
         console.setup()
         code = reparse()

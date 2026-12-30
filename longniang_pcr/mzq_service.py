@@ -148,6 +148,20 @@ def _limit_vcpus(process: subprocess.Popen, limit: int) -> None:
         raise ctypes.WinError(ctypes.get_last_error())
 
 
+class BorrowedProcess:
+    """Only check liveness. The GUI alone owns termination and staging cleanup."""
+    def __init__(self, pid):
+        import psutil
+        self.pid = pid
+        try:
+            self.handle = psutil.Process(pid)
+        except psutil.Error as exc:
+            raise MzqTransientError("MZQ 自检后进程已退出") from exc
+
+    def poll(self):
+        return None if self.handle.is_running() else 1
+
+
 class MzqService:
     def __init__(self, config: Path, *, bundled=False):
         self.config = config
@@ -155,6 +169,10 @@ class MzqService:
         self.lock = threading.RLock()
         self._startup_lock = threading.Lock()
         self._startup = None
+        self.session = None
+        self.failed_pid = None
+        self.reused = False
+        self.cancel_start = None
         self.process = None
         self.port = None
         self._local_launch = None
@@ -170,7 +188,7 @@ class MzqService:
             self.rf_ready = False
             self._rf_attempted = frozenset()
             self._rf_resources = {}
-            if self.process is not None and self.process.poll() is None:
+            if self.session is None and self.process is not None and self.process.poll() is None:
                 self.process.terminate()
                 try:
                     self.process.wait(timeout=5)
@@ -474,10 +492,38 @@ class MzqService:
         env.update(DOTNET_BUNDLE_EXTRACT_BASE_DIR=str(extract), TEMP=str(temp), TMP=str(temp))
         return exe
 
+    def _borrow(self):
+        port, key = self.session
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=360)
+        try:
+            conn.request("GET", "/internal/mzq", headers={
+                "X-MZQ-Key": key, "X-MZQ-Config": json.dumps(str(self.config)),
+                "X-MZQ-Failed": str(self.failed_pid or 0)})
+            response = conn.getresponse()
+            if response.status != 200:
+                raise MzqError("客户端 MZQ 会话不可用")
+            info = json.loads(response.read())
+        except (OSError, http.client.HTTPException) as exc:
+            raise MzqTransientError(f"连接客户端 MZQ 失败：{exc}") from exc
+        finally:
+            conn.close()
+        if "error" in info:
+            raise MzqError(info["error"])
+        self.process = BorrowedProcess(info["pid"])
+        self.port = info["port"]
+        self.launch_exe = Path(info["exe"])
+        self.relay_readings = info["readings"]
+        self.reused = info["reused"]
+        self.failed_pid = None
+        if info["ready"]:
+            self._ready_rf(frozenset(map(tuple, info["coverage"])), info["resources"])
+
     def _start(self):
         if self.process is not None and self.process.poll() is None:
             return
         self.close()
+        if self.session is not None:
+            return self._borrow()
         if not self.config.is_file():
             raise MzqError("未配置通过国服验证的本机 MZQ")
         cfg = self.settings
@@ -508,6 +554,8 @@ class MzqService:
             if not RF_RESOURCE_FILES <= files.keys():
                 raise MzqError("MZQ 配置缺少国服 RF 资源或清单指纹")
             for name, expected in files.items():
+                if self.cancel_start is not None and self.cancel_start.is_set():
+                    raise MzqError("已取消后台自检")
                 if name == exe.name and shared_server:
                     continue  # Validate the staged executable that will actually be launched.
                 if _file_sha256(server / name) != expected:
@@ -577,6 +625,8 @@ class MzqService:
         self._ready_rf(coverage, resources)
 
     def _launch(self, exe, env, cpu_limit, *, cwd):
+        if self.cancel_start is not None and self.cancel_start.is_set():
+            raise MzqError("已取消后台自检")
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             self.port = sock.getsockname()[1]
@@ -589,6 +639,8 @@ class MzqService:
             _limit_vcpus(self.process, cpu_limit)
         deadline = time.monotonic() + 150
         while time.monotonic() < deadline:
+            if self.cancel_start is not None and self.cancel_start.is_set():
+                raise MzqError("已取消后台自检")
             if self.process.poll() is not None:
                 raise MzqTransientError(f"MZQ 启动退出，代码 {self.process.returncode}")
             try:
@@ -652,6 +704,8 @@ class MzqService:
                     results = dict(zip(unique, self._post(list(unique.values()))))
                     return [results[k] for k in keys]
                 except (OSError, http.client.HTTPException) as exc:
+                    if self.session is not None:
+                        self.failed_pid = self.process.pid
                     if attempt:
                         error_type = MzqTimeout if isinstance(exc, TimeoutError) else MzqTransientError
                         error = error_type(f"MZQ 通信失败：{exc}")
@@ -765,12 +819,15 @@ _config_path, _bundled, _ = discover_config()
 _service = MzqService(_config_path, bundled=_bundled)
 _relay_config = _host_config("mzq-relay-local", PROJECT_ROOT)
 _relay = MzqService(_relay_config) if not _service.bundled and _relay_config.is_file() else _service
+if os.environ.get("LNPCR_MZQ_SESSION"):
+    _service.session = _relay.session = json.loads(os.environ.pop("LNPCR_MZQ_SESSION"))
 simulate_many = _service.simulate_many
 verified_rf = _service.verified_rf
 verified_relay_rf = _relay.verified_rf
-atexit.register(_service.close)
-if _relay is not _service:
-    atexit.register(_relay.close)
+if _service.session is None:
+    atexit.register(_service.close)
+    if _relay is not _service:
+        atexit.register(_relay.close)
 
 
 def client_players(players, canonical_affixes, *, relay=False):
@@ -796,12 +853,31 @@ def relay_simulator():
     try:
         yield _relay.simulate_many
     finally:
-        _relay.close()
+        if _relay.session is None:
+            _relay.close()
 
 
 def prewarm(*, relay=False):
     """Overlap first startup with roster recognition when a local MZQ is configured."""
     return (_relay if relay else _service).prewarm()
+
+
+def session_active():
+    return _service.session is not None
+
+
+def session_reused():
+    return session_active() and _service.reused and _relay.reused
+
+
+def wait_for_session(check):
+    """Keep the stop button responsive while the GUI finishes the initial probe."""
+    if session_active():
+        for worker in (_service, _relay):
+            startup = worker._startup
+            while startup is not None and not startup.done():
+                check()
+                time.sleep(.1)
 
 
 def ensure_ready():

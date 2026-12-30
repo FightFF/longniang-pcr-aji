@@ -122,19 +122,29 @@ def _full_call(engine: Any) -> Callable[[np.ndarray], Any]:
     return call
 
 
-def _load() -> None:
+def _load(*, low_cpu=False) -> None:
     global _reader, _liner, _itemizer, _state, _error, _raw
     try:
+        threads = {"intra_op_num_threads": 1, "inter_op_num_threads": 1}
         try:
             from rapidocr import RapidOCR
+            options = {"params": {"EngineConfig.onnxruntime." + k: v for k, v in threads.items()}}
         except ImportError:
             from rapidocr_onnxruntime import RapidOCR
+            options = threads
         import logging
 
         for name in list(logging.root.manager.loggerDict):          # 它自己的提示信息不往窗口里打，免得盖住正常的记录
             if "rapidocr" in name.lower():
                 logging.getLogger(name).setLevel(logging.ERROR)
-        engine = RapidOCR()
+        if low_cpu:
+            try:
+                engine = RapidOCR(**options)
+            except (TypeError, ValueError, KeyError, AttributeError):
+                # 旧版不支持线程配置时，仍允许扫描。
+                engine = RapidOCR()
+        else:
+            engine = RapidOCR()
         full = _full_call(engine)
         _reader = lambda img: _texts(full(img))          # noqa: E731
         _itemizer = lambda img: _items(full(img))        # noqa: E731
@@ -168,9 +178,9 @@ def set_items(fn: Callable[[np.ndarray], list[tuple[str, tuple[int, int, int, in
         _state = "ok"
 
 
-def available() -> bool:
+def available(*, low_cpu=False) -> bool:
     if _state == "untried":
-        _load()
+        _load(low_cpu=low_cpu)
     return _state == "ok"
 
 

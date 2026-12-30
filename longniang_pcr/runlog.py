@@ -169,6 +169,7 @@ class RunLog:
             if error is not None:
                 raise error
         finally:
+            self._ring.clear()
             for f in (self._log, self._ev):
                 try:
                     f.close()

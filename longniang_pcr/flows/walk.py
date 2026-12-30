@@ -639,6 +639,20 @@ class Walk:
         return True, diff, "", after
 
     def _tap_wait(self, s: Seen, box: NBox, label: str, think: bool = False, timeout: float = 6.0) -> str:
+        # 12.6.1 将旧地图按钮的位置改成了跳过。所有恢复和撤退路径都经过这里。
+        controls = getattr(getattr(s, "res", None), "controls", {})
+        if s.page == "battle_ready" and controls:
+            if box == BOX["ready.map"]:
+                box = controls.get("ready_map_round") or controls["ready_map"]
+            elif box == BOX["ready.fight"]:
+                box = controls.get("ready_challenge") or controls["ready_fight"]
+        elif s.page == "win_next" and controls and box == BOX["win.next"]:
+            box = controls["win_next_btn"]
+        elif s.page == "battle_ready" and "ready_map_round" in getattr(s.res, "hits", {}):
+            if box == BOX["ready.map"]:
+                box = (700, 587, 32, 38)
+            elif box == BOX["ready.fight"]:
+                box = (1040, 588, 160, 38)
         res = self.r.tap(s, box, label, think)
         if res != "changed":
             self.r.wait_leave(s.page, timeout)
@@ -1261,14 +1275,21 @@ class Walk:
         return (self.want_retreat and not self.ended and self._retreat_request ==
                 (self.why_retreat, self.area, len(self.moves), self.attempt))
 
-    def _sync_goal(self):
+    def _sync_goal(self, last=""):
         if self.rejoin or (self.afk is not None and self.afk.recovering):
             goal = TaskGoal(GoalKind.REJOIN_RUN if self.seen_pick3 else GoalKind.RECOVER_TO_LAB)
         elif self._matching_retreat():
             goal = TaskGoal(GoalKind.RETREAT_REFUND, self.why_retreat, True,
                             "confirm" if self._refund_pending else "choose_or_confirm")
         else:
-            goal = TaskGoal(GoalKind.PROGRESS_RUN)
+            phase = None
+            if self.seen_pick3 or self.resume:
+                phase = "result" if self.fighting or last in (
+                    "battle", "defeat", "defeat_next", "win_crown", "win", "win_next"
+                ) else "prepare"
+                if last == "defeat" and not self.fighting:
+                    phase = "retry"
+            goal = TaskGoal(GoalKind.PROGRESS_RUN, battle_phase=phase)
         if hasattr(self.r, "set_goal"):
             self.r.set_goal(goal)
         else:
@@ -1705,8 +1726,30 @@ class Walk:
         self._combined_reward_job = None
         self._pending_opening_rule = None
 
+    def _observe_pool(self, img, cards, source):
+        book = self.chars
+        if not isinstance(book, CH.CharBook) or not cards or not isinstance(img, np.ndarray):
+            return
+        norm = to_norm(img)
+        added = []
+        for card in cards:
+            if not isinstance(card, CD.Card) or card.fp is None:
+                continue
+            if CD.pool_five(norm, card, source == "招募") and (name := book.record_five(card)):
+                added.append(name)
+        if not added:
+            return
+        self.road_preview = self.boss_preview = None
+        self._clear_opening()
+        saved = book.save()
+        self.r.log.event("pool_five_owned", names=added, source=source, saved=saved)
+        self.r.log.say(f"      {source}识别到五星自有角色：{'、'.join(added)}。练度暂估，重新扫描后覆盖。")
+        if not saved:
+            self.r.log.say(f"      本次持有记录未保存：{book.error}")
+
     def _read_opening_cards(self, img):
         cards = CD.pick_cards(self.r.book, img)
+        self._observe_pool(img, cards, "开局")
         return cards, [self.chars.identify(c.fp, c.role, c.attr)[0] for c in cards]
 
     def _precompute_opening(self):
@@ -1777,6 +1820,8 @@ class Walk:
                 r.log.shot(s.img, "pick3_count_unreadable", png=True)
                 raise Halt(f"角色选择页连续四次未能确认已选人数（相似度 {score:.2f}），保留本局")
         n = int(key[-1])
+        if n and isinstance(self.chars, CH.CharBook) and self.chars.ids:
+            self._observe_pool(s.img, CD.pick_cards(r.book, s.img), "开局")
         if n >= 3:
             self._clear_opening()
             if r.tap(s, BOX["pick3.invite"], "去邀请") != "changed":
@@ -1789,6 +1834,9 @@ class Walk:
         settings = openings.read(root / "config/settings.json")
         guild_pick = settings.get("guild_picks", {}).get(guild)
         auto = openings.mode(settings) == "auto"
+        if (not n and (not auto or isinstance(guild_pick, list))
+                and isinstance(self.chars, CH.CharBook) and self.chars.ids):
+            self._observe_pool(s.img, CD.pick_cards(r.book, s.img), "开局")
         if (auto or self.scout) and n == 0 and self.pick_auto is None and not self.opening_checked:
             if auto and not isinstance(guild_pick, list) and not self.want_retreat:
                 try:
@@ -3615,6 +3663,13 @@ class Walk:
                 self.eff_tank = True
                 r.log.say("      游戏在「对首领的有效效果」中标记了坦克型。")
                 r.log.event("boss_effect", tank=True)
+        visible_pool = None
+        if (isinstance(self.chars, CH.CharBook) and tb["phase"] in ("clear", "scan")
+                and tb["tabs"] is None and self.chars.new_units
+                and any(name in self.chars.new_units and self.chars.owns(name) is not True
+                        for name in self.run_units)):
+            visible_pool = CD.list_cards(r.book, s.img)
+            self._observe_pool(s.img, visible_pool, "编队")
         members = CD.member_cards(r.book, s.img)
         n_mem = sum(1 for m in members if m is not None)
         fill = (not is_boss) or boss <= self._boss_teams()
@@ -3689,7 +3744,12 @@ class Walk:
                     tb.update(tabs=tabs, ti=len(tabs), screens=0, eff=[], named_direct="named-roster",
                               named_roster=(units, weights), by_name={name: card.fp for name, card in present.items()})
             named = tb.get("named_direct")
-            cards = [] if named or (is_boss and self.joint_boss_scan is not None) else CD.list_cards(r.book, s.img)
+            cards = []
+            if not named and not (is_boss and self.joint_boss_scan is not None):
+                if visible_pool is None:
+                    visible_pool = CD.list_cards(r.book, s.img)
+                    self._observe_pool(s.img, visible_pool, "编队")
+                cards = visible_pool
             if tb["tabs"] is None:
                 if cur is None:
                     self._tap_tab(s, tb, "all", is_boss)
@@ -5235,13 +5295,16 @@ class Walk:
         return self.enemy_stage if enemy == self._learning_enemy() else None
 
     def _defeat_box(self, s: Seen, which: str) -> NBox:
-        """失败页面上「重新挑战」（which="retry"）/「结束」（"end"）按钮的位置。首领战的失败页面按钮比普通战低一截，所以现找。"""
-        sc, (x, y, _w, _h) = self.r.book.find_mark(s.img, f"btn_defeat_{which}") if f"btn_defeat_{which}" in self.r.book.marks else (0.0, (0, 0, 0, 0))
-        if sc <= 0:
-            return BOX[f"defeat.{which}"]
-        return (x - (60.0 if which == "retry" else 80.0), y - 6.0, 230.0, 40.0)
+        """只点目标文字。三按钮布局中，旧版「结束」的落点可能是「跳过」。"""
+        box = self._defeat_mark(s, f"btn_defeat_{which}")
+        if box is None:
+            raise Halt("未确认战败页的「重新挑战」按钮" if which == "retry" else "未确认战败页的「结束」按钮")
+        return box
 
-    def _defeat_next_mark(self, s: Seen, key: str) -> NBox | None:
+    def _defeat_mark(self, s: Seen, key: str) -> NBox | None:
+        controls = getattr(getattr(s, "res", None), "controls", {})
+        if controls:
+            return controls.get(key.removeprefix("btn_") if key in ("btn_defeat_retry", "btn_defeat_end") else key)
         book = self.r.book
         mark = book.marks.get(key)
         if mark is None:
@@ -5253,7 +5316,7 @@ class Walk:
         """这一场是怎么输的。首领战的失败页面上有每个人的血条：还有人活着 = 时间到了（伤害不够）；全空 = 队伍倒了。
         普通战的失败页面上没有这些，看不出来，返回 None。"""
         book = self.r.book
-        if "btn_defeat_retry" not in book.marks:
+        if getattr(getattr(s, "res", None), "controls", None) or "btn_defeat_retry" not in book.marks:
             return None, []
         sc, (_x, y, _w, _h) = book.find_mark(s.img, "btn_defeat_retry")
         if sc <= 0 or y < 652:                       # 按钮在上面那个位置：普通战的失败页面
@@ -6181,7 +6244,7 @@ class Walk:
                     return True
                 self.report_done = True
                 return False
-            matched = self._defeat_next_mark(s, "btn_defeat_next_report") if splash else None
+            matched = self._defeat_mark(s, "btn_defeat_next_report") if splash else None
             seen, note = (True, "defeat_next template") if matched else RP.button_seen(s.img, r.book)
             if not seen:                             # 这张画面上没有「伤害报告」（已经翻到「获得道具」那张了，或者按钮没认出来）
                 if where == "defeat" and self.report_waits < 2:
@@ -6482,7 +6545,7 @@ class Walk:
                 return
             if self.defeat_report:
                 self._settle_tag_attempts()  # Persist before the splash can disappear.
-            next_box = self._defeat_next_mark(s, "btn_defeat_next")
+            next_box = self._defeat_mark(s, "btn_defeat_next")
             if next_box is None:
                 r.pause(0.5)
             else:
@@ -6658,6 +6721,7 @@ class Walk:
                 r.pause(0.5 * self.patience)
                 return
             names = self._recruit_names(s, cards, offsets)
+            self._observe_pool(s.img, cards, "招募")
             complete = all(names) and len(set(names)) == len(names)
             if not complete and self.choice_wait < 2 and ocr.available():
                 self.choice_wait += 1
@@ -7696,13 +7760,18 @@ class Walk:
         if self.advisor is not None and self.estimate:
             started = None
             if not (AD.mzq_service.verified_rf() and AD.mzq_service.verified_relay_rf()):
-                self.r.log.say("      正在启动并自检 MZQ…")
+                self.r.log.say("      正在连接客户端 MZQ，等待后台自检…" if AD.mzq_service.session_active()
+                               else "      正在启动并自检 MZQ…")
                 started = time.perf_counter()
             try:
+                AD.mzq_service.wait_for_session(self.r.check)
                 AD.mzq_service.ensure_ready()
             except (AD.mzq_service.MzqError, OSError) as exc:
                 raise Halt(f"MZQ 启动失败，已停止（未开新局）：{exc}") from exc
-            if started is not None:
+            if AD.mzq_service.session_reused() and not getattr(self.advisor, "_mzq_reuse_logged", False):
+                self.r.log.say("      已复用客户端自检通过的 MZQ。")
+                self.advisor._mzq_reuse_logged = True
+            elif started is not None:
                 elapsed = time.perf_counter() - started
                 self.r.log.say(f"      MZQ 自检通过（{elapsed:.1f} 秒）。")
             relay_info = AD.mzq_service.relay_status()
@@ -7931,7 +8000,7 @@ class Walk:
         route_position, route_page, switches = None, "", 0
         last_bet_page = ""
         while True:
-            self._sync_goal()
+            self._sync_goal(last)
             s: Seen = r.observe()
             self._poll_combined_review()
             page = s.page
@@ -8199,6 +8268,7 @@ class Walk:
                     self.auto_done = True
                     r.wait_leave(page)
             elif page == "battle" and self.seen_pick3:
+                self._sync_goal("battle")
                 self._watch_battle()
             elif page == "win_next" and self.seen_pick3:
                 if not self._damage_report(s, "boss" if self.battle_kind == "boss" else "win"):

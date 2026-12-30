@@ -200,7 +200,7 @@ def report_roster(log, chars):
     if chars.error:
         log.say(f"  角色记录读取失败。{chars.error}")
     if not chars.sightings or not chars.scan.get("done", len(chars.roster) >= 30):
-        log.say("  缺少完整账号名单，部分角色的持有状态无法核实。请在「其他 → 扫描角色」完成一轮扫描。")
+        log.say("  缺少完整账号名单，部分角色的持有状态无法核实。请在「其他 → 扫描练度」完成一轮扫描。")
     elif chars.scan.get("count", len(chars.sightings)) != len(chars.sightings):
         log.say("  上次完整扫描人数与头像记录数不一致，模拟时可能无法确认借用角色。请重新扫描角色。")
     if chars.loose or chars.unread_n:
@@ -255,6 +255,10 @@ def main() -> int:
         args.full = True
     cfg = config.load()
     wk = cfg.get("walk", {})
+    estimate = (bool(wk.get("estimate", True)) or args.mzq) and not args.no_mzq
+    if estimate and AD.mzq_service.session_active():
+        AD.mzq_service.prewarm()
+        AD.mzq_service.prewarm(relay=True)
     fm = cfg.get("farm") if isinstance(cfg.get("farm"), dict) else {}
     # V1.0（2026-11-25 用户定的）：黎明界迷宫（--full，不是连续刷）走到最终首领跟前不再自动撤退——
     #   没加 --spend（界面上没勾「使用门票」）：停在最终首领跟前，任务结束；只打这一局，不看分数。
@@ -569,7 +573,6 @@ def main() -> int:
         if chars.reset_note:
             log.say("  " + chars.reset_note)
     growth = (chars.seed_path or chars.path).with_name("account_growth.json")
-    estimate = (bool(wk.get("estimate", True)) or args.mzq) and not args.no_mzq
     combined = None
     try:
         combined = journey_combined.CombinedPolicy(journey_combined.MODEL_PATH)

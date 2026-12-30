@@ -502,13 +502,59 @@
      {
       "key": "defeat_end",
       "rect": [
-       735,
+       570,
        642,
-       70,
+       235,
        32
       ],
       "thr": 0.6,
       "search": 26
+     }
+    ]
+   ]
+  },
+  {
+   "id": "battle_ready",
+   "name": "战斗准备",
+   "dark": false,
+   "black": false,
+   "wait": false,
+   "anchors": [
+    [
+     {
+      "key": "ready_map_round",
+      "rect": [
+       685,
+       575,
+       63,
+       67
+      ]
+     }
+    ],
+    [
+     {
+      "key": "ready_skip",
+      "rect": [
+       851,
+       590,
+       75,
+       40
+      ]
+     },
+     {
+      "key": "ready_skip_disabled",
+      "rect": [851, 590, 75, 40]
+     }
+    ],
+    [
+     {
+      "key": "ready_challenge",
+      "rect": [
+       1080,
+       590,
+       80,
+       40
+      ]
      }
     ]
    ]
@@ -2102,10 +2148,10 @@
     32
    ],
    "region": [
-    640,
-    620,
-    260,
-    90
+    544,
+    616,
+    287,
+    84
    ],
    "thr": 0.6
   },

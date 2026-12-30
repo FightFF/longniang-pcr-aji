@@ -269,7 +269,8 @@ def attach(book: CH.CharBook, learned_dir: Path) -> int:
     """把以前从资料站读来的名单和属性交给头像库。返回名单里有多少个角色。"""
     directory = Path(learned_dir)
     index = load_index(directory / "wiki.json")
-    updates = load_index(directory / "unit-cn.json")["chars"]
+    from . import unit_preload
+    updates = unit_preload.snapshot(directory / "unit-cn.json")[1].get("chars", {})
     chars = {**index["chars"], **updates}
     params = index.get("params")
     if updates and params:
@@ -285,6 +286,14 @@ def attach(book: CH.CharBook, learned_dir: Path) -> int:
                 book.set_wiki(name, fps)
     book.wiki_upgrades = {name: entry["up"] for name, entry in chars.items()
                           if isinstance(entry.get("up"), dict)}
+    live = unit_preload.releases()
+    book.new_units = {e["name"] for uid, e in live.items() if not unit_preload.cards()[uid]["slot"]}
+    for uid, event in live.items():
+        name = event["name"]
+        if slot := event.get("slot"):
+            book.wiki_upgrades[name] = {**book.wiki_upgrades.get(name, {}), f"ue{slot}": True}
+        elif event.get("recognition"):
+            chars[name] = {**chars.get(name, {}), **event["recognition"], "id": int(uid)}
     book.ids.update({name: entry["id"] for name, entry in chars.items() if type(entry.get("id")) is int})
     book.known_names |= set(chars)
     book.attrs.update({n: e["attr"] for n, e in chars.items() if e.get("attr")})
@@ -725,7 +734,7 @@ def apply_icons(book: CH.CharBook, learned_dir: Path, say: Callable[[str], None]
         book.save()
         if len(pairs) < MIN_PAIRS:
             say(f"  资料站的头像已经下好了，但还不能用：要先知道它和游戏里的头像差多少，这得有 {MIN_PAIRS} 个以上“在游戏里见过、名字又确定”的角色来对"
-                f"（现在 {len(pairs)} 个）。可在「其他 → 扫描角色」补充账号头像。")
+                f"（现在 {len(pairs)} 个）。可在「其他 → 扫描练度」补充账号头像。")
         else:
             say(f"  ! 资料站的头像和游戏里的头像没对上（{len(pairs)} 个角色，相似度中位数 {score:.2f}，要到 {GOOD}）。"
                 "本次未写入新的资料站头像，仍可使用已有头像。")
@@ -742,7 +751,7 @@ def apply_icons(book: CH.CharBook, learned_dir: Path, say: Callable[[str], None]
     say(f"  资料站的头像和游戏里的对上了（用 {len(pairs)} 个角色对的，相似度 {score:.2f}；缩放 {params['s']}，偏移 {params['dx']:+.0f}, {params['dy']:+.0f}）。"
         f"已经把 {out['added']} 个角色的头像（每个最多三种）记进头像库。")
     if st["total"]:
-        say(f"  「扫描角色」看到的 {st['total']} 张头像：{st['named']} 张定下了全名"
+        say(f"  「扫描练度」看到的 {st['total']} 张头像：{st['named']} 张定下了全名"
             + (f"，{st['split']} 张知道本名、但对不上是哪个版本" if st["split"] else "")
             + (f"，{st['unread']} 张名字没读出来、头像也没对上" if st["unread"] else "") + "。")
     if st["fixed"]:

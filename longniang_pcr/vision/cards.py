@@ -4,7 +4,7 @@
 
 - 角色卡（队伍编组的名单和成员栏、开局「角色选择」）：卡片中心 (cx, cy) 时，右下角白底小条里
   左边是职能图标 (cx+12, cy+37)，右边是属性图标 (cx+38, cy+37)，都是 24×24。
-  左下角那一小块会在“星级”和“三个小圆点”之间来回切换，不稳定，所以不读它。
+  左下角在星级和装备圆点之间切换，只在数字清楚时采信五星。
 - 「角色加入奖励」三选一：卡片大 1.2 倍，属性图标左上角在 (317 + 370×i, 366)，职能在它左边 31 像素。
 - 「获得道具的机会」是连结印记时：属性徽标大约 1.55 倍，左上角在 (308 + 370×i, 356) 附近。
 - 「获得道具的机会」是迷宫遗物时：物品图左下角有系列徽标 (192 + 370×i, 329)，44×44；左上角有 1～3 颗星。
@@ -16,6 +16,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -319,6 +321,36 @@ def member_cards(book: PageBook, img: np.ndarray) -> list[Card | None]:
         else:
             out.append(_card(book, norm, cx, cy, index=i, selected=True))
     return out
+
+
+@lru_cache(maxsize=1)
+def _pool_badges():
+    path = Path(__file__).resolve().parents[2] / "assets/pages/pool-badges.npz"
+    try:
+        with np.load(path) as data:
+            return dict(data)
+    except (OSError, ValueError):
+        return {}
+
+
+def pool_five(norm, card, recruit=False):
+    """Require the actual numeral, not a favourite ribbon or equipment dots."""
+    templates = _pool_badges()
+    if not templates or card.selected or card.busy:
+        return False
+    def score(key, dx, dy):
+        template = templates[key]
+        h, w = template.shape[:2]
+        x, y = card.cx + dx - w//2, card.cy + dy - h//2
+        roi = norm[y-5:y+h+5, x-5:x+w+5]
+        if roi.shape[:2] != (h+10,w+10):
+            return None
+        return cv2.matchTemplate(roi, template, cv2.TM_CCOEFF_NORMED).max()
+    digit = score("recruit", -51, 54) if recruit else score("five", -41, 44)
+    if digit is None or digit < .84:
+        return False
+    badge = score("borrow_large", 49, -55) if recruit else score("borrow", 43, -43)
+    return badge is not None and badge < .65
 
 
 def pick_cards(book: PageBook, img: np.ndarray) -> list[Card]:

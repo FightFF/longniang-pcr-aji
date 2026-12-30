@@ -174,13 +174,19 @@ class CharBook:
         self.reset_note = ""                          # 读到了旧格式的库、清掉重来时，这里写一句话（给界面上说一声）
         self._bases: tuple[int, dict[str, list[str]]] = (-1, {})
         self.seed_revision: int | None = None
+        # Keep maze evidence separate from measured training and scan counts.
+        self.pool_owned: dict[str, int] = {}
+        self.new_units: set[str] = set()
         self._disk_hash = None
         self._load(self.path)
         if self.seed_path is not None:
             self._refresh_seed(self.seed_path)
         builtin_portraits = (table or {}).get("portrait_fingerprints")
         if builtin_portraits:
-            self._load_builtin_portraits((table or {}).get("ids", {}), builtin_portraits)
+            from . import unit_preload
+            extra = {e["name"]: int(uid) for uid, e in unit_preload.releases().items()
+                     if e.get("recognition") and e.get("slot") == 0}
+            self._load_builtin_portraits({**self.ids, **extra}, builtin_portraits)
 
     def _load_builtin_portraits(self, ids: dict[str, int], portraits: dict[str, dict[str, str]]) -> None:
         """补足各角色版本的离线头像，保留已记录的游戏指纹和账号数据。"""
@@ -211,8 +217,11 @@ class CharBook:
         seed._load(source)
         if seed.error or seed.reset_note:
             return
+        if self.scan.get("roster_revision") != seed.scan.get("roster_revision"):
+            self.pool_owned.clear()
         self.entries, self.sightings, self.scan = seed.entries, seed.sightings, seed.scan
         self.resolve_sightings()
+        self.discard_scanned_pool()
         self.seed_revision = revision
 
     def _load(self, source: Path | None) -> None:
@@ -251,6 +260,8 @@ class CharBook:
             if source == self.path:
                 self.stats = {str(k): dict(v) for k, v in (d.get("stats") or {}).items()}
                 self.seed_revision = d.get("seed_revision")
+                self.pool_owned = {n: uid for n, uid in (d.get("pool_owned") or {}).items()
+                                   if isinstance(n, str) and type(uid) is int}
             self.scan = dict(d.get("scan") or {}) if isinstance(d.get("scan"), dict) else {}
             self.resolve_sightings()
         except Exception as e:  # noqa: BLE001  库坏了就当空的重新学，不让流程停下
@@ -276,6 +287,8 @@ class CharBook:
                  "stats": self.stats, "scan": self.scan}
             if self.seed_revision is not None:
                 d["seed_revision"] = self.seed_revision
+            if self.pool_owned:
+                d["pool_owned"] = self.pool_owned
             payload = json.dumps(d, ensure_ascii=False, indent=1).encode()
             with NamedTemporaryFile(dir=self.path.parent, delete=False) as out:
                 out.write(payload)
@@ -710,15 +723,35 @@ class CharBook:
         return (self.toughs_p if kind == "phys" else self.toughs_m).get(name or "")
 
     def owned(self) -> set[str]:
-        """账号里有哪些角色（全名）：「读角色」读到并且定下了全名的。没读过（或者读到的太少，不像是读完了）返回空集——那就不知道。"""
-        return set(self.roster) if self.scan.get("done", len(self.roster) >= 30) else set()
+        """实扫持有和角色池确认的五星。单张五星不能证明其余角色未持有。"""
+        scanned = set(self.roster) if self.scan.get("done", len(self.roster) >= 30) else set()
+        return scanned | {n for n, uid in self.pool_owned.items() if self.ids.get(n) == uid}
+
+    def discard_scanned_pool(self):
+        for name in self.roster:
+            self.pool_owned.pop(name, None)
+
+    def record_five(self, card):
+        if card.fp is None or not card.attr:
+            return None
+        name, score = self.identify(card.fp, card.role, card.attr)
+        if (not name or score < SAME_SIGHT or name in self.roster or not self.ids.get(name)
+                or self.pool_owned.get(name) == self.ids[name]
+                or self.reference_portrait_name(card.fp, card.attr) != name):
+            return None
+        self.pool_owned[name] = self.ids[name]
+        return name
 
     def owns(self, name: str | None) -> bool | None:
         """这个角色玩家自己有没有（黎明界里没有的角色也能借来用，但练度低——2026-11-27 用户定的：编队最优先上玩家自己有的）。
-        True = 有（「读角色」读到过）；False = 没有；None = 说不准：名字没认出来、没读过角色（或者上一次没读完）、
+        True = 实扫或角色池五星确认；False = 没有或新角色尚未确认；None = 说不准：名字没认出来、没读过角色（或者上一次没读完）、
         这个本名在角色页上还有头像没分出是哪个版本、或者有好几张头像的名字根本没读出来。说不准的一律当成有。"""
         if not name:
             return None
+        if name in self.pool_owned and self.pool_owned[name] == self.ids.get(name):
+            return True
+        if name in self.new_units:
+            return name in self.roster
         if not self.scan.get("done", len(self.roster) >= 30):
             return None
         if name in self.roster:

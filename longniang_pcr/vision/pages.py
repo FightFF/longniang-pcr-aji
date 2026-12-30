@@ -164,6 +164,7 @@ class PageResult:
     hits: dict[str, tuple[float, tuple[int, int]]] = field(default_factory=dict)
     note: str = ""
     wait: bool = False                       # 等待类页面（加载中、黑屏、数据连接、胜利演出）
+    controls: dict[str, tuple[int, int, int, int]] = field(default_factory=dict)
 
     @property
     def known(self) -> bool:
@@ -314,6 +315,71 @@ class PageBook:
                 key in self.marks and self.has_mark(norm, key) for key in ("map_boss1", "map_boss2")):
             return PageResult("map", "开局地图", "page", 1.0, busy)
         return PageResult("unknown", "认不出的画面", "unknown", 0.0, busy, None)
+
+    def battle_controls(self, img, phase: str) -> PageResult | None:
+        """按当前任务寻找同排操作或标题与按钮，位置由当前截图决定。"""
+        norm = to_norm(img)
+        prepped = {}
+        layouts = {
+            "prepare": (
+                ("battle_ready", ("ready_map_round", "ready_challenge")),
+                ("battle_ready", ("ready_map", "ready_fight")),
+            ),
+            "result": (
+                ("defeat", ("defeat_end", "defeat_retry")),
+                ("defeat_next", ("btn_defeat_next", "defeat_next_title", "btn_defeat_next_report")),
+                ("win_next", ("win_next_btn", "win_logo")),
+                ("win_next", ("win_next_btn", "win_items")),
+            ),
+        }
+        # 重试后可能仍在战败页等待，或已经返回战斗准备。
+        layouts["retry"] = layouts["result"] + layouts["prepare"]
+        found = {}
+
+        def locate(key):
+            if key in found:
+                return found[key]
+            if key not in self.tmpl:
+                return None
+            t = self.tmpl[key]
+            mode = {"win_logo": "yellow", "defeat_next_title": "color"}.get(key, "gray")
+            if mode not in prepped:
+                prepped[mode] = _prep(norm, mode)
+            top = key in ("win_logo", "win_items", "defeat_next_title", "btn_defeat_next_report")
+            y0, y1 = (0, 360) if top else (360, 720)
+            roi = prepped[mode][y0:y1]
+            scores = cv2.matchTemplate(roi, t, cv2.TM_CCOEFF_NORMED)
+            _, score, _, (x, y) = cv2.minMaxLoc(scores)
+            h, w = t.shape[:2]
+            found[key] = None
+            if score < .80:
+                return None
+            if mode == "gray":
+                ratio = (float(roi[y:y+h, x:x+w].mean()) + 1) / (float(t.mean()) + 1)
+                if not DIM_LO <= ratio <= DIM_HI:
+                    return None
+            # 多个同名按钮不能靠最高分猜选。
+            scores[max(0,y-h//2):y+h//2+1, max(0,x-w//2):x+w//2+1] = 0
+            if cv2.minMaxLoc(scores)[1] >= .80:
+                return None
+            found[key] = score, (x, y+y0, w, h)
+            return found[key]
+
+        candidates = []
+        for page, keys in layouts.get(phase, ()):
+            if any(locate(key) is None for key in keys):
+                continue
+            boxes = {key: found[key][1] for key in keys}
+            if page in ("battle_ready", "defeat"):
+                (x, y, w, h), (right, top, _, height) = boxes.values()
+                if x + w >= right or abs((y + h/2) - (top + height/2)) > 30:
+                    continue
+            hits = {key: (found[key][0], boxes[key][:2]) for key in keys}
+            candidates.append(PageResult(page, self.names[page], "page", min(s for s,_ in hits.values()),
+                                         hits=hits, controls=boxes, note="按目标匹配按钮"))
+        if len(candidates) != 1 and not (candidates and all(p.page == "win_next" for p in candidates)):
+            return None
+        return candidates[0]
 
     # ---- 在画面上找一个小标记 ----
     def find_mark(self, img: np.ndarray, key: str) -> tuple[float, tuple[int, int, int, int]]:

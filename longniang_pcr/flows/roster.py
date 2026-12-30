@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import cv2
@@ -110,8 +111,9 @@ class RosterScan:
     def _tap(self, box: tuple[float, float, float, float], label: str, *, fast: bool = False) -> None:
         w, h = self.dev.size
         sx, sy = w / NORM_W, h / NORM_H
-        delay = self.human.react_delay()
-        self.human.wait(min(delay, .08) if fast else delay)
+        if not (fast and box == NEXT_BOX):
+            delay = self.human.react_delay()
+            self.human.wait(min(delay, .08) if fast else delay)
         self.human.tap((box[0] * sx, box[1] * sy, box[2] * sx, box[3] * sy), label)
         self.taps += 1
         self.log.event("tap", label=label, box=list(box))
@@ -132,7 +134,7 @@ class RosterScan:
 
     def _tap_scan_step(self, box, label, ready, can_retry):
         self._tap(box, label, fast=True)
-        result = self._until(ready, timeout=1.1, interval=.065)
+        result = self._until(ready, timeout=1.1, interval=.035 if box == NEXT_BOX else .065)
         if result is not None:
             return result
         img = self._shot()
@@ -272,6 +274,28 @@ class RosterScan:
             if active(to_norm(frame))!=3:
                 self._halt(frame, "未确认角色导航所在页面")
             self._tap((232,666,57,38), "角色一览")
+
+    def open_alpha_lobby(self):
+        """完整练度扫描收尾。只从已确认的强化页经冒险进入迷宫首页。"""
+        from .retreat_drill import BOX
+        from ..vision import alpha_scan
+
+        def adventure(img, _norm):
+            result = self.book.recognize(img)
+            return result.page == "adventure" and not result.busy and not result.wait
+
+        def lobby(img, _norm):
+            return alpha_scan.lobby(cv2.resize(img, (1360, 765)))
+
+        img = self._shot()
+        if not growth.page_title(img, "公主骑士强化", allow_ocr=False):
+            raise Halt("未确认公主骑士强化页，未点击导航。")
+        self._tap(BOX["home.adventure"], "冒险")
+        if self._until(adventure, timeout=10, interval=.35) is None:
+            raise Halt("未确认冒险页，未点击迷宫入口。")
+        self._tap(BOX["adventure.lab"], "黎明界迷宫")
+        if self._until(lobby, timeout=12, interval=.35) is None:
+            raise Halt("未确认迷宫首页，未进入阿尔法强化。")
 
     def _element_skill_progress(self, frame, visible_page, stage, active):
         ranks = {}
@@ -416,7 +440,10 @@ class RosterScan:
         training = g.setdefault("training", {})
         if star is not None:
             training["star"] = star
-        training.update(growth.character_panel(img))
+        started = time.monotonic()
+        stats = {}
+        training.update(growth.character_panel(img, self._panel_cache, stats))
+        panel_done = time.monotonic()
         name = g.get("name")
         uid = self.chars.ids.get(name)
         released = unique_equipment.availability(uid, self.chars.wiki_upgrades.get(name, {}))
@@ -447,7 +474,8 @@ class RosterScan:
         if current_tab == "unique":
             equipment = growth.unique_equipment_slots(img, norm, uid, released)
             training["unique"] = unique_equipment.loadout(previous, released, equipment)
-        self.log.event("character_growth", n=self.count, star=star, training=training)
+        return dict(**stats, panel_ms=round((panel_done - started) * 1000),
+                    equipment_ms=round((time.monotonic() - panel_done) * 1000))
 
     # ---- 主流程 ----
     def _avatar(self, frame):
@@ -464,6 +492,14 @@ class RosterScan:
         return target["fp"]
 
     def run(self, mode="full") -> dict[str, Any]:
+        self._panel_cache = []
+        try:
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="roster-ocr") as worker:
+                return self._run(mode, worker)
+        finally:
+            self._panel_cache.clear()
+
+    def _run(self, mode, worker):
         t0 = time.time()
         if not ocr.available():
             raise Halt("这台电脑上的文字识别（OCR）没装好，读不了名字：" + ocr.why_missing())
@@ -501,6 +537,8 @@ class RosterScan:
             entered = True
         bad = noname = unread_run = 0
         while True:
+            prefetched = False
+            switched = next_frame is not None
             if next_frame is None:
                 img = self._shot()
                 norm = to_norm(img)
@@ -541,6 +579,7 @@ class RosterScan:
                 self._halt(img, f"{where}。请等待画面稳定、关闭遮挡窗口，再从角色一览或角色强化页扫描")
             entered = True
             base = ""
+            known = None
             if icon and icon["fp"] is not None:
                 known = next((g for g in self.chars.sightings
                               if CD.same_card(g["fp"], icon["fp"]) >= CH.SAME_SIGHT), None)
@@ -576,8 +615,10 @@ class RosterScan:
                 last_read = None
                 self._wait(0.35)
                 continue
-            # 换角色时有过渡：同一个名字、同一张头像连续读到两次才算数
-            if last_read is None or last_read[0] != base or CD.same_card(last_read[1], fp) < 0.9:
+            # 侧箭头换人时数据先于立绘更新。专武页已切到已知头像，直接读这一帧。
+            ready = (switched and current_tab == "unique" and known and base
+                     and CD.same_card(known["fp"], fp) >= .9)
+            if not ready and (last_read is None or last_read[0] != base or CD.same_card(last_read[1], fp) < .9):
                 last_read = (base, fp)
                 self._wait(.20)
                 continue
@@ -603,7 +644,17 @@ class RosterScan:
                 self.count += 1
                 star = early_star[1] if early_star and CD.same_card(early_star[0], fp) >= .9 else None
                 pending = dict(g, training=dict(g.get("training") or {}))
-                self._read_training(pending, img, norm, fp, star, current_tab)
+                # 仅专武页可离线识别。设备、日志和断点仍由主线程操作，最多提前一人。
+                prefetched = bool(ready and not repair and self.count < self.max_chars)
+                if prefetched:
+                    task = worker.submit(self._read_training, pending, img.copy(), norm.copy(),
+                                         fp, star, current_tab)
+                    next_frame = self._next_character(fp)
+                    timing = task.result()
+                else:
+                    timing = self._read_training(pending, img, norm, fp, star, current_tab)
+                self.log.event("character_growth", n=self.count, star=star, training=pending["training"],
+                               prefetched=prefetched, **(timing or {}))
                 g["training"] = pending["training"]
                 if not repair:
                     if first is None:
@@ -659,13 +710,18 @@ class RosterScan:
             prev = fp
             last_read = None
             early_star = None
-            next_frame = self._next_character(fp)
+            if not prefetched:
+                next_frame = self._next_character(fp)
             if next_frame is None:
                 self.log.say("  连续点击后未能换人，已保留断点。")
                 break
         # 读完一圈了才算数：编队时要靠这份名单分“玩家自己有的角色”和“黎明界借的角色”，只读了一半的话没读到的会被当成没有
         if done and not repair:
-            self.chars.scan = {"done": True, "count": len(order), "order": order}
+            from .. import unit_preload
+            self.chars.scan = {"done": True, "count": len(order), "order": order,
+                               "roster_revision": time.time_ns(),
+                               "unit_notices": sorted(unit_preload.notice_events())}
+            self.chars.pool_owned.clear()
         st = self.chars.resolve_sightings()
         self.chars.save()
         res = {"ok": True, "done": bool(done), "count": self.count, "read": sum(1 for b in self.seen if b), "new": self.new, "unread": len(self.unread),

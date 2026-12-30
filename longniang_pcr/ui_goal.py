@@ -23,6 +23,7 @@ class TaskGoal:
     reason: str = ""
     allow_refund_retreat: bool = False
     retreat_stage: str | None = None
+    battle_phase: str | None = None
 
 
 @dataclass(frozen=True)

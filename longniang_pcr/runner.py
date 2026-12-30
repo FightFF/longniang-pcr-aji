@@ -178,6 +178,16 @@ class Runner:
         self.log.keep(img)
         ready = time.perf_counter()
         result = self.book.recognize(img)
+        goal = getattr(self, "goal", None)
+        if (goal and goal.kind == GoalKind.PROGRESS_RUN and goal.battle_phase
+                and result.page in ("unknown", "win") and result.bar_y is None
+                and not result.busy and not result.wait
+                and not (self.recovery and self.recovery.recovering)):
+            matched = self.book.battle_controls(img, goal.battle_phase)
+            if matched and (result.page == "unknown" or matched.page == "win_next"):
+                result = matched
+                self.log.event("goal_controls", phase=goal.battle_phase, page=result.page,
+                               boxes=result.controls, score=round(result.score, 3))
         end = time.perf_counter()
         # Sample normal reads, always record stalls. Capture includes retries and conversion.
         self._frame_count = getattr(self, "_frame_count", 0) + 1
@@ -356,6 +366,19 @@ class Runner:
                 self.log.say(f"      画面已经变成「{again.res.name}」了，取消操作，重新看。")
                 self.log.event("skip_changed", page=seen.page, now=again.page, label=label)
                 return False
+            if getattr(seen.res, "controls", None) or getattr(again.res, "controls", None):
+                before, after = seen.res.controls, again.res.controls
+                if before.keys() != after.keys() or any(
+                        not ui_goal.same_button(box, after[key]) for key, box in before.items()):
+                    self.log.event("skip_changed", page=seen.page, label=label, why="goal_controls")
+                    return False
+            if seen.page == "defeat":
+                # 新旧战败布局共用页面名，侧边按钮换位后不能沿用先前的触摸位置。
+                before = seen.res.hits.get("defeat_end")
+                after = again.res.hits.get("defeat_end")
+                if not before or not after or abs(before[1][0] - after[1][0]) > 30:
+                    self.log.event("skip_changed", page=seen.page, label=label, why="defeat_layout")
+                    return False
             overlay = getattr(seen, "overlay_action", None)
             if isinstance(overlay, afk.Act):
                 # 两层弹窗可能都叫 unknown。按钮消失、换位或变成其他动作时取消触摸。

@@ -6,6 +6,8 @@ from functools import lru_cache
 from .paths import PROJECT_ROOT
 
 SLOTS = ("1", "2")
+# 国服一专满级标记 MAX 对应的等级，随国服上限调整。
+FIRST_LEVEL_CAP = 370
 
 
 @lru_cache(maxsize=1)

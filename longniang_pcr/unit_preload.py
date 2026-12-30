@@ -62,12 +62,49 @@ def matches(rule, item):
             and item.get("attr") == ("fire","water","wind","light","dark")[element])
 
 
+def snapshot(path):
+    # VMware 共享目录可能允许普通写入却拒绝覆盖式重命名。
+    # 只读完整快照，写备用文件中断时仍能使用上一次成功的名单。
+    paths = (path, path.with_suffix(".fallback.json"))
+    for p in sorted(paths, key=lambda p: stamp(p) or (0, 0), reverse=True):
+        version = stamp(p)
+        data = read(p, version)
+        if data.get("source") == "satroki" and isinstance(data.get("chars"), dict):
+            return version, data
+    return (0, 0), {}
+
+
+def save_snapshot(data, say):
+    import os
+    SYNC.parent.mkdir(exist_ok=True, parents=True)
+    tmp = SYNC.with_suffix(f".{os.getpid()}.tmp")
+    payload = json.dumps(data, ensure_ascii=False)
+    try:
+        tmp.write_text(payload, encoding="utf8")
+        try:
+            tmp.replace(SYNC)
+        except PermissionError:
+            backup = SYNC.with_suffix(".fallback.json")
+            backup.write_text(payload, encoding="utf8")
+            if json.loads(backup.read_bytes()) != data:
+                raise OSError("备用名单校验失败")
+            say("  共享目录不支持替换文件，国服预载名单已保存到备用缓存。")
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def releases():
     """A CN notice overrides discovery, including postponements. Never unlock by JP date."""
     now = now_cn()
     # Prefer the newest successful CN snapshot. Removed entries must not
     # reappear through a stale secondary source.
-    sources = [read(path, stamp(path)) for path in sorted((WIKI, SYNC), key=lambda p: stamp(p) or (0,0), reverse=True)]
+    version, synced = snapshot(SYNC)
+    sources = [read(WIKI, stamp(WIKI)), synced]
+    if version > (stamp(WIKI) or (0, 0)):
+        sources.reverse()
     calendar = read(CALENDAR, stamp(CALENDAR)).get("events", {})
     available = {}
     for wiki in sources:
@@ -102,11 +139,33 @@ def releases():
                 continue
             if now >= start:
                 available[u] = event
+    for uid, event in list(available.items()):
+        # A pool offer can be valued with the preloaded loan panel without
+        # claiming it is an independently verified MZQ NPC.
+        if not cards()[uid]["slot"] and "npc" not in event:
+            available[uid] = {"estimate_borrow": True, **event}
     return available
 
 
+def notice_events():
+    """Stable across renames and the transition from feed to confirmed calendar."""
+    notices = {}
+    for uid, event in releases().items():
+        slot = cards()[uid]["slot"]
+        key = f"{uid}:{slot}"
+        start = event.get("start")
+        when = ""
+        if start:  # releases() validated the calendar; feed-only entries have no release time.
+            date = datetime.fromisoformat(start)
+            if date.tzinfo is None:
+                date = date.replace(tzinfo=CN)
+            when = date.astimezone(CN).strftime("%Y-%m-%d" if len(start) == 10 else "%Y-%m-%d %H:%M")
+        notices[key] = dict(id=key, name=event["name"], slot=slot, start=start, time_cn=when)
+    return notices
+
+
 def revision():
-    return (stamp(WIKI), stamp(SYNC), stamp(CALENDAR), now_cn().date().isoformat(), sorted(releases()))
+    return (stamp(WIKI), snapshot(SYNC)[0], stamp(CALENDAR), now_cn().date().isoformat(), sorted(releases()))
 
 
 def resolve(inputs, name, live):
@@ -122,6 +181,31 @@ def resolve(inputs, name, live):
     return candidates.pop()
 
 
+def pool_training(uid, event, rows):
+    """Use the current unbroken account panel, never a future or +10 panel."""
+    today = now_cn().date().isoformat()
+    scanned = [r.get("training") or {} for r in rows]
+    ranks = [t["rank"] for t in scanned if type(t.get("rank")) is int]
+    levels = [t["level"] for t in scanned if type(t.get("level")) is int]
+    for key, row in reversed(sorted(cards()[uid]["variants"].items())):
+        phase, day = key.split("@")
+        if phase != "account/new" or "+" in day:
+            continue
+        level, rank, star = row["panel"]["account"][0][1:4]
+        if event.get("caps"):
+            if [level, rank, len(row["slots"])] != event["caps"]:
+                continue
+        elif day > today:
+            continue
+        if ranks and max(ranks) < rank:
+            continue
+        if levels and max(levels) < level:
+            continue
+        if star == 5:
+            return dict(level=level, rank=rank, star=5, pool_estimate=True)
+    return {}
+
+
 def observations(advisor, mods, names):
     from .mzq_inputs import _read, MZQInputError
     portraits = getattr(advisor, "portraits", None)
@@ -135,6 +219,12 @@ def observations(advisor, mods, names):
     else:
         rows = ()
     result = {name: ({}, None) for name in names}
+    owned = getattr(portraits, "pool_owned", {})
+    if isinstance(owned, dict) and owned:
+        for uid, event in releases().items():
+            name = event["name"]
+            if name in result and owned.get(name) == int(uid) and not cards()[uid]["slot"]:
+                result[name] = (pool_training(uid, event, rows), None)
     for row in rows:
         name = row.get("name")
         if name in result:
@@ -151,7 +241,8 @@ def select(u, profile, event, evidence):
     slot = rule["slot"]
     stage = "new"
     if profile == "npc":
-        if event.get("npc") is not True:
+        if event.get("npc") is not True and not (
+                not slot and event.get("estimate_borrow") and "npc" not in event):
             return None
         if slot:
             stage = "after" if slot == 1 and event.get("npc_unique") == 30 else "before"
@@ -159,12 +250,17 @@ def select(u, profile, event, evidence):
         unique = training.get("unique") or {}
         levels = [observed_level(str(i), unique.get(str(i)) or {}) for i in (1,2)]
         if slot:
+            # Only the newly released slot defaults to empty.
+            current = unique.get(str(slot)) or {}
+            if (current.get("equipped") is None and not current.get("level") and not current.get("stars")
+                    and (event.get("slot") == slot or event.get("discovered"))):
+                levels[slot-1] = -1
             if any((unique.get(str(i)) or {}).get("from_previous_scan") for i in range(1, slot+1)):
                 return None
             if None in levels[:slot]:
                 return None
             stage = "after" if levels[slot-1] > 0 else "before"
-            if event.get("discovered") and (unique.get(str(slot)) or {}).get("released") is not True:
+            if event.get("discovered") and levels[slot-1] > 0 and current.get("released") is not True:
                 return None
         if not all(training.get(k) for k in ("level","rank","star")):
             return None
@@ -194,8 +290,12 @@ def select(u, profile, event, evidence):
 def sync_cn(say, check, get=None):
     """Refresh public CN metadata at startup only. Do not send roster information."""
     from . import wiki
+    confirmed = [e for e in releases().values() if "slot" in e]
+    if confirmed:
+        say("  国服公告已开放：" + "、".join(e["name"] + ("专武" + str(e["slot"]) if e["slot"] else "")
+                                             for e in confirmed) + "。按实扫练度选档。")
     now = now_cn()
-    previous = read(SYNC, stamp(SYNC))
+    previous = snapshot(SYNC)[1]
     if isinstance(previous.get("checked"), (float,int)) and 0 <= now.timestamp() - previous["checked"] < 6 * 3600:
         return
     if not cards():
@@ -221,19 +321,14 @@ def sync_cn(say, check, get=None):
             if rule["slot"] and not (item.get("up") or {}).get("ue"+str(rule["slot"])):
                 continue
             selected[name] = item
-        import os
-        SYNC.parent.mkdir(exist_ok=True, parents=True)
-        tmp = SYNC.with_suffix(f".{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(dict(source="satroki", checked=now.timestamp(), chars=selected,
-                                        version=info.get("lastModified"), caps=[info.get(k) for k in ("maxLevel","maxRank","maxSlots")]),
-                                  ensure_ascii=False), encoding="utf8")
-        tmp.replace(SYNC)
+        save_snapshot(dict(source="satroki", checked=now.timestamp(), chars=selected,
+                           version=info.get("lastModified"), caps=[info.get(k) for k in ("maxLevel","maxRank","maxSlots")]), say)
     except Exception as exc:
         say(f"  国服预载名单未刷新，沿用本地资料（{type(exc).__name__}）。")
         return
     check()
     new = {n:item for n,item in selected.items() if not cards()[str(item["id"])]["slot"]}
-    say(f"  国服名单匹配预载角色 {len(new)} 人、专武 {len(selected)-len(new)} 项，按实际扫描选档。")
+    say(f"  资料站匹配预载角色 {len(new)} 人、专武 {len(selected)-len(new)} 项，公告优先，按实际扫描选档。")
     if new:
         try:
             wiki.download_icons({"chars":new}, SYNC.parent/"icons", say, check, get=get)

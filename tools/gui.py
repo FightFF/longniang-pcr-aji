@@ -85,8 +85,7 @@ FROM_SETTINGS = (("guild", "guild"), ("laps", "laps"), ("equip", "auto_equip"), 
 MZQ_IMPORT = "mzq_import"
 MZQ_DOWNLOAD = "mzq_download"
 MZQ_DOWNLOAD_DB = "mzq_download_db"
-IMPORT_XLN = "import_xln"
-GROUPS = (("黎明界迷宫", ("15",)), ("其他", ("16", "17", IMPORT_XLN, "6", "8")))
+GROUPS = (("黎明界迷宫", ("15",)), ("其他", ("16", "17", "6", "8")))
 EXPORT = "6"              # 「导出排查包」
 RESET = "8"               # 清除测试分支记录，保留账号名单和设置
 FIRST_RUN = "9"           # 「首次设置」：不在上面的分组里——只在还没做过的时候，在界面最上面单独显示一张卡片
@@ -121,8 +120,6 @@ def build_cmd(key: str, items: dict[str, tuple], opts: dict[str, Any], python: s
         return [python, str(TOOLS / "mzq_manager.py"), "--download", "--yes"]
     if key == MZQ_DOWNLOAD_DB:
         return [python, str(TOOLS / "mzq_manager.py"), "--download-db"]
-    if key == IMPORT_XLN:
-        return [python, str(TOOLS / "import_xinlongniang.py")]
     cmd = [python, str(TOOLS / items[key][0])]
     if key == "16" and opts.get("scan_mode") in ("resume", "repair"):
         cmd.append("--" + opts["scan_mode"])
@@ -416,10 +413,12 @@ class Launcher:
                       UPGRADE: ("程序更新", "正式"),
                       MZQ_IMPORT: ("本地导入 MZQ", "正式"),
                       MZQ_DOWNLOAD: ("下载官方 MZQ", "正式"),
-                      MZQ_DOWNLOAD_DB: ("下载 MZQ 数据库", "正式"),
-                      IMPORT_XLN: ("导入新龙娘账号：从导入文件夹读取 account.json", "正式")}
+                      MZQ_DOWNLOAD_DB: ("下载 MZQ 数据库", "正式")}
         self.lock = threading.RLock()
         self.closing = False
+        self.mzq_session = None
+        self.mzq_port = None
+        self.mzq_key = None
         self.lines: list[str] = []
         self.base = 0                       # lines[0] 是第几行（旧的行会丢掉）
         self.tail = ""                      # 还没换行的那半行（工具在提问时，问题就停在这里）
@@ -431,6 +430,51 @@ class Launcher:
         self.restart = 0.0                  # 清除测试分支记录成功的时刻（0 = 没有）：界面该重新打开了
         self.facts: dict[str, Any] = {}     # 这一项跑到哪了：档位、第几局、区域、输赢、重开几次、估分（界面上那排小标签）
         self.prefs_path = lock_path().parent / "gui_prefs.json"     # 上次在界面上选的公会、局数、开关：下次打开还是它
+        self.notice_path = self.prefs_path.with_name("unit-notices.json")
+
+    def _dismissed(self):
+        try:
+            values = json.loads(self.notice_path.read_bytes())
+            return {v for v in values if isinstance(v, str)} if isinstance(values, list) else set()
+        except (ValueError, OSError):
+            return set()
+
+    def unit_notices(self):
+        from longniang_pcr import unit_preload
+        from datetime import datetime
+        path = self.root / "data/learned/portraits.json"
+        scan = unit_preload.read(path, unit_preload.stamp(path)).get("scan")
+        # 首次设置可跳过，不能拿它当作扫完名单的依据。老用户重扫时仍保留上次完成记录。
+        if not isinstance(scan, dict) or scan.get("done") is not True:
+            return []
+        active = unit_preload.notice_events()
+        if not active:
+            return []
+        seen = self._dismissed()
+        if isinstance(scan.get("unit_notices"), list):
+            seen.update(k for k in scan["unit_notices"] if isinstance(k, str))
+        # 兼容旧版导入的存档，按当时的导入时间判断更新。
+        revision = scan.get("roster_revision")
+        if scan.get("source") == "xinlongniang_import" and type(scan.get("scanned_at")) in (int, float):
+            revision = scan["scanned_at"] * 1e9
+        if type(revision) in (int, float):
+            for key, event in active.items():
+                if event["start"]:
+                    date = datetime.fromisoformat(event["start"])
+                    if date.tzinfo is None:
+                        date = date.replace(tzinfo=unit_preload.CN)
+                    if revision >= date.timestamp() * 1e9:
+                        seen.add(key)
+        return [item for key, item in active.items() if key not in seen]
+
+    def dismiss_notices(self, keys):
+        if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
+            raise ValueError("无效的通知列表")
+        with self.lock:
+            allowed = {row["id"] for row in self.unit_notices()}
+            seen = self._dismissed() | allowed.intersection(keys)
+            self.notice_path.parent.mkdir(parents=True, exist_ok=True)
+            self.notice_path.write_text(json.dumps(sorted(seen)), encoding="utf-8")
 
     # ---- 输出 ----
     def _add(self, text: str) -> None:
@@ -486,6 +530,9 @@ class Launcher:
                 break
             self._add(dec.decode(data))
         code = job.proc.wait()
+        with self.lock:
+            if self.job is job:
+                self.mzq_key = None
         job.ended = time.time()
         try:
             job.stop_file.unlink(missing_ok=True)
@@ -510,6 +557,24 @@ class Launcher:
                 return False, "正在完全退出…"
             return self._start_cmd(name, cmd, key)
 
+    def _mzq_owner(self):
+        from longniang_pcr.mzq_session import Session
+        if self.mzq_session is None:
+            self.mzq_session = Session(self.root, self.note)
+        return self.mzq_session
+
+    def warm_mzq(self):
+        if self.load_prefs().get("15", {}).get("mzq", True):
+            with self.lock:
+                if not self.closing and not self.running() and self.mzq_session is None:
+                    self._mzq_owner().warm()
+
+    def _release_mzq(self):
+        self.mzq_key = None
+        if self.mzq_session is not None:
+            self.mzq_session.close()
+            self.mzq_session = None
+
     def _start_cmd(self, name: str, cmd: list[str], key: str) -> tuple[bool, str]:
         if self.restart:
             return False, "正在重新打开界面"
@@ -519,6 +584,14 @@ class Launcher:
         stop_file = rt / f"stop_{os.getpid()}_{int(time.time() * 1000)}.flag"
         env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8", PYTHONUTF8="1",
                    LNPCR_STOP_FILE=str(stop_file), LNPCR_GUI="1")
+        self.mzq_key = None
+        if key in (UPGRADE, MZQ_IMPORT, MZQ_DOWNLOAD, MZQ_DOWNLOAD_DB):
+            self._release_mzq()
+        elif key == "15" and "--mzq" in cmd and self.mzq_port:
+            if self.mzq_session is None:
+                self._mzq_owner().warm()
+            self.mzq_key = secrets.token_urlsafe(32)
+            env["LNPCR_MZQ_SESSION"] = json.dumps([self.mzq_port, self.mzq_key])
         try:
             proc = subprocess.Popen(cmd, cwd=str(self.root), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, bufsize=0,
@@ -552,6 +625,8 @@ class Launcher:
             name = "单独采集强化"
         elif key == "16" and opts and opts.get("reparse") is True:
             name = "重新解析角色版本"
+        elif key == "16":
+            name = "扫描练度"
         if opts and key in OPTIONS:
             self.save_prefs(key, opts)
         return self.start_cmd(name, build_cmd(key, self.items, opts or {}, self.python), key)
@@ -641,6 +716,7 @@ class Launcher:
                 else:
                     self._shutdown_job(job, wait)
         finally:
+            self._release_mzq()
             self._kill_processes(mzq_processes(self.root))
 
     def _shutdown_job(self, job: Job, wait: float) -> None:
@@ -722,6 +798,8 @@ class Launcher:
                 if self.release and tag != "正式":
                     continue
                 head, _, rest = text.partition("：")
+                if k == "16":
+                    head, rest = "扫描练度", "从角色一览开始，依次扫描角色、专武、公主骑士强化和阿尔法节点"
                 if not rest and "（" in head:                 # 没有冒号的：括号里的话当说明，按钮上只留名字
                     head, _, rest = head.partition("（")
                     rest = rest[:-1] if rest.endswith("）") else rest
@@ -870,6 +948,7 @@ details.runs{margin:2px 0 8px}details.runs>summary{cursor:pointer;font-size:12px
 #left::-webkit-scrollbar{width:6px}#left::-webkit-scrollbar-track{background:transparent}
 #left::-webkit-scrollbar-thumb{background:#b9c5dd;border-radius:3px}#left::-webkit-scrollbar-thumb:hover{background:#8fa0c4}
 #more{margin-bottom:2px}
+#scan-mode{flex:1;min-width:0;font:inherit;font-size:12px;padding:3px;border:1px solid var(--line);border-radius:6px;color:var(--ink)}
 #mzq-resources{margin-top:8px;padding-top:6px;border-top:1px solid var(--line);overflow-wrap:anywhere}
 /* 页面里自己的提示框（2026-11-25 用户截图：浏览器自带的那种比小窗口还宽，字和「取消」被切掉，标题还写着“127.0.0.1:端口 显示”）：
    盖在窗口正中、比窗口窄一圈，内容多了在框里滚，两个按钮一直看得全 */
@@ -902,6 +981,21 @@ details.runs{margin:2px 0 8px}details.runs>summary{cursor:pointer;font-size:12px
 #replay-run{flex:1;min-width:0;font:inherit}
 #replay-frame{border:0;width:100%;height:calc(100% - 44px)}
 .rolerow+.rolerow{margin-top:7px}
+#upgrade{position:relative;white-space:nowrap}
+#upgrade.has-update::after{content:"";position:absolute;top:-3px;right:-2px;width:8px;height:8px;
+ background:#e63147;border:1.5px solid white;border-radius:50%;box-shadow:0 0 0 1px #e6314726}
+#unit-alert{background:#fffaf0;border:1px solid #efd59e;color:#674725;font-size:12px;line-height:1.55}
+#unit-alert[hidden]{display:none}
+#unit-alert .notice-head{display:flex;align-items:center;justify-content:space-between;gap:6px}
+#unit-alert .notice-head strong{font-size:13px}
+#unit-alert .notice-head button{background:none;color:#765c40;border:0;padding:2px 0;font-size:11px;cursor:pointer}
+#unit-alert .notice-time{margin:2px 0;color:#765c40;font-size:11.5px;font-variant-numeric:tabular-nums}
+#unit-alert .notice-line+.notice-time{border-top:1px solid #efd59e;margin-top:5px;padding-top:4px}
+#unit-alert .notice-line{overflow-wrap:anywhere}
+#unit-alert .notice-line b{display:inline-block;min-width:3.7em;color:#91551b}
+#unit-alert .notice-actions{display:flex;align-items:center;gap:8px;margin-top:5px}
+#unit-alert .notice-actions span{flex:1;font-size:11.5px}
+#unit-alert .notice-actions button{flex:none;padding:4px 10px;font-size:12px}
 </style></head><body>
 <header><img id="logo" alt="" onerror="this.style.display='none'"><div class="ttl"><b>__APP_NAME__</b> <small style="color:var(--ink2);font-size:10px">V__VERSION__</small></div>
  <button id="upgrade" type="button" onclick="checkRelease(true)">检查更新</button>
@@ -919,21 +1013,28 @@ details.runs{margin:2px 0 8px}details.runs>summary{cursor:pointer;font-size:12px
 <div id="chips"></div>
 <div id="ask"><div id="askq"></div><div id="askrow"><span id="askbtns"></span>
  <input id="inp" placeholder="在这里填你的回答，按回车" onkeydown="if(event.key==='Enter')send()"><button id="asksend" onclick="send()">确定</button></div></div>
-<main><div id="left"><div id="first" class="card" style="display:none"></div><div id="hero" class="card" style="display:none"></div><details id="stats" class="card"><summary>统计<small id="statsn"></small></summary>
+<main><div id="left"><div id="first" class="card" style="display:none"></div>
+<section id="unit-alert" class="card" aria-label="国服角色更新" aria-live="polite" hidden>
+ <div class="notice-head"><strong>国服角色更新</strong><button type="button" onclick="dismissUnits()">本批不再提醒</button></div>
+ <div id="unit-list"></div>
+ <div class="notice-actions"><span>获得新角色或装上新专武后，请重新扫描。</span>
+  <button class="primary" type="button" data-key="16" onclick="scanUnits()">重新扫描</button></div>
+</section>
+<div id="hero" class="card" style="display:none"></div><details id="stats" class="card"><summary>统计<small id="statsn"></small></summary>
  <div class="gorow note">
   <button id="breplay" type="button" class="ghost" onclick="openReplay()">决策回放</button>
   <span>看看每局用了哪些阵容、选了哪些遗物、买了什么。</span>
  </div>
  <div id="statsbody" class="note"></div></details>
 <details id="more" class="card"><summary>其他</summary><div id="grid"></div>
- <section id="mzq-resources"><h2>MZQ 资源</h2><div id="mzq-resource-status" class="note" role="status"></div>
+ <details id="mzq-resources"><summary>MZQ 资源</summary><div id="mzq-resource-status" class="note" role="status"></div>
   <div class="gorow">
    <button type="button" class="ghost" onclick="refreshMzq()">检查 MZQ 状态</button>
    <button type="button" class="ghost" data-key="mzq_import" onclick="run('mzq_import')">本地导入 MZQ</button>
    <button type="button" class="ghost" data-key="mzq_download" onclick="run('mzq_download')">下载官方 MZQ</button>
    <button type="button" class="ghost" data-key="mzq_download_db" onclick="run('mzq_download_db')">下载 MZQ 数据库</button>
   </div>
- </section>
+ </details>
 </details></div><div id="right"><div id="log"></div></div></main>
 <div id="dlg" hidden><div id="dlgbox" role="dialog" aria-modal="true" aria-labelledby="dlgttl"><div id="dlgttl">__APP_NAME__</div><div id="dlgmsg"></div>
  <div id="dlgbtn"><button id="dlgno" class="ghost" onclick="dlgClose(false)">取消</button><button id="dlgok" class="primary" onclick="dlgClose(true)">确定</button></div></div></div>
@@ -1106,19 +1207,35 @@ function toggleOptionTip(e){
   }
 }
 const BRIEF = {       // 「其他」里的每一项：按钮右边一句话（细的写在鼠标停上去的提示里）
-  '16': '在游戏的「角色」页扫描，结果保存在本地',
   '17': '联网刷新角色名单、属性和头像',
-  'import_xln': '从导入文件夹读取练度和公主骑士强化',
   '6': '导出阿吉魔改版排查包，包含运行记录、截图、设置和环境信息',
   '8': '变回刚下载时的样子，首次设置重来',
 };
+const scanChoices = {
+  full: ['完整扫描'],
+  resume: ['继续上次扫描', '继续扫描', '从上次中断的阶段继续，阿尔法阶段可从迷宫首页继续'],
+  repair: ['补采未确认项', '补采', '从角色一览开始，只复核未确认的角色和专武'],
+  growth: ['单独采集强化', '采集强化', '从角色一览或公主骑士强化页开始，只采集公主骑士强化和职能精通'],
+  alpha: ['采集阿尔法', '采集阿尔法', '从黎明界迷宫首页或阿尔法页开始，只查看强化节点'],
+  reparse: ['重新解析角色版本', '重新解析', '使用已有扫描记录，无需启动游戏'],
+};
+function scanChoice(mode){
+  const [, action, hint] = mode === 'full' ? [null, find('16').title, find('16').desc] : scanChoices[mode];
+  $('scan-action').textContent = action;
+  $('scan-hint').textContent = hint;
+}
+function runScan(){
+  const mode = $('scan-mode').value;
+  return run('16', mode === 'growth', mode === 'reparse', mode === 'alpha',
+             mode === 'resume' || mode === 'repair' ? mode : '');
+}
 function itemHtml(it){
-  const growth = it.key === '16' ? '<div class="rolerow"><button data-key="16" onclick="run(\'16\', true)">单独采集强化</button><span class="desc">从游戏的「角色一览」或「公主骑士强化」开始</span></div>'
-    + '<div class="rolerow"><button data-key="16" onclick="run(\'16\', false, false, true)">采集阿尔法</button><span class="desc">从黎明界迷宫首页或阿尔法页开始，横向采集已点满的节点树</span></div>'
-    + '<div class="rolerow"><button data-key="16" onclick="run(\'16\', false, false, false, \'resume\')">继续上次扫描</button><span class="desc">角色扫完自动采集练度，练度中断时直接续采强化</span></div>'
-    + '<div class="rolerow"><button data-key="16" onclick="run(\'16\', false, false, false, \'repair\')">补采未确认项</button><span class="desc">从角色一览查找，全名或专武未确认的角色才重读</span></div>'
-    + '<div class="rolerow"><button data-key="16" onclick="run(\'16\', false, true)">重新解析角色版本</button><span class="desc">使用已有扫描记录，无需启动游戏</span></div>' : '';
-  return '<div class="item"><div class="rolerow"><button data-key="' + it.key + '" onclick="run(\'' + it.key + '\')" title="' + esc(it.desc) + '">' + esc(it.title) + '</button><span class="desc">' + esc(BRIEF[it.key]) + '</span></div>' + growth + '</div>';
+  if (it.key === '16') return `<div class="item"><div class="rolerow">
+    <button type="button" data-key="16" id="scan-action" onclick="runScan()">${esc(it.title)}</button>
+    <select id="scan-mode" aria-label="扫描方式" onchange="scanChoice(this.value)">
+    ${Object.entries(scanChoices).map(([id, [label]]) => `<option value="${id}">${label}</option>`).join('')}
+    </select></div><div id="scan-hint" class="desc">${esc(it.desc)}</div></div>`;
+  return '<div class="item"><div class="rolerow"><button data-key="' + it.key + '" onclick="run(\'' + it.key + '\')" title="' + esc(it.desc) + '">' + esc(it.title) + '</button><span class="desc">' + esc(BRIEF[it.key]) + '</span></div></div>';
 }
 function drawFirst(){
   const el = $('first');
@@ -1211,7 +1328,8 @@ function drawMenu(){
   drawFirst();
   drawHero();
   const other = menu.find(g => g.title === '其他');
-  $('grid').innerHTML = other ? other.items.map(itemHtml).join('') : '';
+  $('grid').innerHTML = other ? other.items.map(itemHtml).join('') +
+    `<div class="item"><div class="rolerow"><button type="button" onclick="window.open('https://github.com/FightFF/longniang-pcr-aji', '_blank', 'noopener,noreferrer')">GitHub</button><span class="desc">访问阿吉版项目主页，查看源码、反馈问题</span></div></div>` : '';
   $('more').style.display = other ? '' : 'none';
 }
 function setButtons(){
@@ -1226,15 +1344,60 @@ function detail(set){
   try { localStorage.setItem('lnpcr_detail', on ? '1' : '0'); } catch (e) {}
   if (on) { const log = $('log'); log.scrollTop = log.scrollHeight; }
 }
+let unitIds = [], noticeRequest = 0;
+async function refreshUnits(){
+  const seq = ++noticeRequest;
+  try {
+    const data = await api('/api/unit-notices');
+    if (seq !== noticeRequest || !Array.isArray(data.items)) return;
+    const batches = new Map();
+    for (const item of data.items) {
+      const time = item.time_cn || '';
+      if (!batches.has(time)) batches.set(time, [[], [], []]);
+      batches.get(time)[item.slot].push(esc(item.name));
+    }
+    const lines = [];
+    for (const time of [...batches.keys()].sort().reverse()) {
+      const label = time ? '实装时间　' + esc(time) + '（北京时间）' : '实装时间待确认';
+      lines.push('<div class="notice-time">' + label + '</div>');
+      batches.get(time).forEach((names, slot) => {
+        if (names.length) lines.push('<div class="notice-line"><b>' + ['新角色','一专','二专'][slot] +
+          '</b>' + names.join('、') + '</div>');
+      });
+    }
+    unitIds = data.items.map(item => item.id);
+    $('unit-list').innerHTML = lines.join('');
+    $('unit-alert').hidden = !unitIds.length;
+    setButtons();
+  } catch (e) { /* 网络或文件读取失败不影响挂机 */ }
+}
+async function dismissUnits(){
+  try {
+    const res = await api('/api/unit-notices', {ids:unitIds});
+    if (!res.ok) return tellBox(res.msg || '暂时无法保存提醒设置。');
+    ++noticeRequest;
+    $('unit-alert').hidden = true;
+    refreshUnits();
+  } catch (e) { tellBox('暂时无法保存提醒设置。'); }
+}
+async function scanUnits(){
+  if (running) return;
+  if (await askBox('请先在游戏中打开「角色一览」。\n\n现在完整扫描角色并更新练度吗？完成后本批提醒会自动消失。') && !running)
+    return run('16');
+}
 let autoInstall = false;
-async function checkRelease(manual){
+async function checkRelease(manual, notifyOnly = false){
   const button = $('upgrade');
   if (button.disabled) return;
   button.disabled = true;
   try {
     const info = await api(manual ? '/api/release?notes=1' : '/api/release');
-    button.textContent = info.tag ? '更新至 ' + info.tag : '检查更新';
-    const automatic = !manual && info.ok && info.tag && autoInstall && !running && !gone;
+    if (info.ok) {
+      button.classList.toggle('has-update', !!info.tag);
+      button.title = info.tag ? '发现新版本 ' + info.tag + '，点击查看更新说明' : '检查更新';
+      button.setAttribute('aria-label', button.title);
+    }
+    const automatic = !manual && !notifyOnly && info.ok && info.tag && autoInstall && !running && !gone;
     if (!manual && !automatic) return;
     if (!info.ok) return await tellBox(info.msg || '暂时无法检查更新。');
     const notes = '\n\n更新说明\n' + (info.notes || '暂未获取到更新说明。');
@@ -1259,8 +1422,6 @@ async function run(key, growthOnly = false, reparse = false, alphaOnly = false, 
   }
   if (key === 'mzq_download_db' && !await askBox('需要已下载或导入官方 MZQ。缺少 rainbow.json 时会从 GitHub 下载，'
       + '随后临时启动本地官方 MZQ 服务器下载国服 .db 数据库。\n\n确定下载吗？')) return;
-  if (key === 'import_xln' && !await askBox('从项目「导入」文件夹读取新龙娘 account.json，转换为本地练度和公主骑士强化。'
-      + '校验通过后保留原有基础头像指纹，并自动备份旧文件。校验失败不会覆盖旧档，请改用「扫描角色」。\n\n确定导入吗？')) return;
   const opts = {}, it = find(key);
   if (key === '16' && scanMode) opts.scan_mode = scanMode;
   if (key === '16' && alphaOnly) opts.alpha_only = true;
@@ -1411,7 +1572,7 @@ async function poll(){
   const finishedMzq = checkMzqCompletion && mzqRefreshPending && !running;
   if (finishedMzq) mzqRefreshPending = false;
   if ((wasRunning && !running) || s.lines.some(line => line.includes("✓ 打通了："))) loadStats();
-  if ((wasRunning && !running) || finishedMzq) reloadMenu();
+  if ((wasRunning && !running) || finishedMzq) { reloadMenu(); refreshUnits(); }
   wasRunning = running;
   setButtons();
 }
@@ -1432,7 +1593,12 @@ window.addEventListener('pagehide', () => { if (!gone) navigator.sendBeacon('/ap
   const m = await api('/api/menu'); menu = m.groups; firstRun = !!m.first_run; mzqStatus = m.mzq;
   drawMenu(); loadStats(); poll(); setInterval(poll, 450);
   autoInstall = m.auto_install === true;
-  if (m.update_check) checkRelease(false);
+  refreshUnits();
+  setInterval(refreshUnits, 10 * 60 * 1000);
+  if (m.update_check) {
+    checkRelease(false);
+    setInterval(() => checkRelease(false, true), 6 * 60 * 60 * 1000);
+  }
 })();
 </script></body></html>
 """
@@ -1486,6 +1652,20 @@ class Server:
                 return u.path, q
 
             def do_GET(self) -> None:                    # noqa: N802
+                if self.path == "/internal/mzq":
+                    la = outer.launcher
+                    session, key = la.mzq_session, la.mzq_key
+                    if (not key or not session or la.closing or self.headers.get("Origin")
+                            or not secrets.compare_digest(self.headers.get("X-MZQ-Key", ""), key)):
+                        self._json({}, 403)
+                        return
+                    try:
+                        result = session.acquire(json.loads(self.headers["X-MZQ-Config"]),
+                                                 int(self.headers["X-MZQ-Failed"]))
+                    except Exception as exc:
+                        result = {"error": str(exc)}
+                    self._json(result)
+                    return
                 got = self._ok()
                 if got is None:
                     return
@@ -1493,6 +1673,8 @@ class Server:
                 if path == "/":
                     outer.seen_page = True
                     self._send(200, page_html().encode("utf-8"), "text/html; charset=utf-8")
+                elif path == "/api/unit-notices":
+                    self._json({"items": outer.launcher.unit_notices()})
                 elif path == "/api/release":
                     la = outer.launcher
                     try:
@@ -1575,7 +1757,13 @@ class Server:
                 except Exception:  # noqa: BLE001
                     body = {}
                 la = outer.launcher
-                if path == "/api/run":
+                if path == "/api/unit-notices":
+                    try:
+                        la.dismiss_notices(body.get("ids") if isinstance(body, dict) else None)
+                        ok, msg = True, ""
+                    except (ValueError, OSError) as exc:
+                        ok, msg = False, f"无法保存通知设置：{exc}"
+                elif path == "/api/run":
                     ok, msg = la.start(str(body.get("key", "")), body.get("opts") if isinstance(body.get("opts"), dict) else {})
                 elif path == "/api/input":
                     ok, msg = la.send(str(body.get("text", ""))[:200])
@@ -1625,6 +1813,7 @@ class Server:
         self.httpd = ThreadingHTTPServer(("127.0.0.1", port), H)
         self.httpd.daemon_threads = True
         self.port = self.httpd.server_address[1]
+        launcher.mzq_port = self.port
         self.url = f"http://127.0.0.1:{self.port}/?t={self.token}"
 
     def serve(self) -> None:
@@ -1823,7 +2012,8 @@ def main(items: dict[str, tuple], extra: dict[str, tuple], release: bool = False
     with _instance_guard():
         url = running_instance()
         if not url:
-            srv = Server(Launcher(items, extra, release))
+            launcher = Launcher(items, extra, release)
+            srv = Server(launcher)
             srv.serve()
             write_lock(srv)
     if url:                                          # 已经开着：再给它开一个窗口就行
@@ -1833,6 +2023,7 @@ def main(items: dict[str, tuple], extra: dict[str, tuple], release: bool = False
         threading.Thread(target=_auto_cleanup, args=(srv.launcher.root,), name="gui-auto-cleanup", daemon=True).start()
     except RuntimeError:
         pass
+    launcher.warm_mzq()
     how = open_window(srv.url)
     print("")
     print("  图形界面已经打开" + (f"（{how}）" if how else "失败了，请自己用浏览器打开下面的地址") + "。")

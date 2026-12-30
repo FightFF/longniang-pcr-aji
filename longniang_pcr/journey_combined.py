@@ -438,7 +438,9 @@ class CombinedPolicy:
                 growth = (str(path), stat.st_mtime_ns, stat.st_size)
             except OSError:
                 growth = None
-        return fingerprint((panels, growth, unit_preload.revision()))
+        pool = getattr(portraits, "pool_owned", {})
+        inferred = {name: pool[name] for name in resolved if isinstance(pool, dict) and name in pool}
+        return fingerprint((panels, inferred, growth, unit_preload.revision()))
 
     def road_tasks(self, area, count, levels):
         observed = Counter(levels)
@@ -603,6 +605,8 @@ class CombinedPolicy:
                 key = unit_preload.select(u, profile, live[u], evidence[name])
                 if key:
                     versions[u] = key
+                    if evidence[name][0].get("pool_estimate") or (loan and live[u].get("estimate_borrow")):
+                        estimated.append(name)
                     roster.append((u, profile))
                     continue
                 if not unit_preload.cards()[u]["slot"]:

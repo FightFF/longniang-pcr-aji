@@ -90,7 +90,7 @@ def unit(book, owned, rates, name, role, attr, *, abilities=None):
                    func=book.role_as(name), tags=book.tags(name), atk=book.atk(name),
                    aid=book.aid(name), hit=book.hit(name), pos=book.pos(name),
                    pvp=book.is_pvp(name),
-                   unlisted=bool(owned and book.owns(name) is False), abilities=abilities)
+                   unlisted=bool((owned or name in getattr(book, "new_units", ())) and book.owns(name) is False), abilities=abilities)
 
 
 def compare(team, offers, pick, profile, targets, tweak=None, eligible=None):

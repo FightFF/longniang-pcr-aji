@@ -286,7 +286,28 @@ def character_star(img):
 
 
 _UNIQUE_LEVEL = r"(?:等级|等級|[Ll][Vv]\.?)([1-9]\d{0,2})"
+_UNIQUE_MAX = re.compile(r"(?:等级|等級|LV\.?)?MAX", re.I)
 _UNIQUE_STAR = r"(?:[★☆](\d)|(\d)[星★☆])"
+
+
+def _first_level(img, x, y, *, unreleased=False):
+    # 两种宽度都先试单行识别，避免窄框截字就启动整套检测。
+    reads = [ocr.label_reads(img, box, ink=None) for box in
+             ((x-25, y+27, 75, 25), (x-47, y+28, 95, 24))]
+    for _ in range(2):
+        for reader in reads:
+            item = next(reader, None)
+            if not item:
+                continue
+            label = clean(item[1])
+            if _UNIQUE_MAX.fullmatch(label):
+                return unique_data.FIRST_LEVEL_CAP
+            if match := re.fullmatch(_UNIQUE_LEVEL, label):
+                return int(match[1])
+        # 未开放且没有匹配专武图标时，直接交给右侧面板确认。
+        if unreleased:
+            break
+    return None
 
 
 @lru_cache(maxsize=384)
@@ -394,9 +415,7 @@ def unique_equipment_slots(img, norm, uid=None, released=None):
             if equipped is False:
                 continue
         if slot == "1" and (match or (dual or all(border(z) for z in (282, 381)))):
-            level = number(norm, (x-25, y+27, 75, 25), _UNIQUE_LEVEL)
-            if level is None:
-                level = number(norm, (x-47, y+28, 95, 24), _UNIQUE_LEVEL)
+            level = _first_level(img, x, y, unreleased=not match and released.get(slot) is False)
             if level:
                 slots.setdefault(slot, {}).update(released=True, equipped=True, level=level)
         elif slot == "2" and (stars := _unique_stars(norm, (x, y))) is not None and (stars or match):
@@ -442,6 +461,11 @@ def unique_equipment_slots(img, norm, uid=None, released=None):
     elif selected == "1" and record.get("equipped") is not False:
         levels = {int(match[1]) for label in labels if (match := re.fullmatch(_UNIQUE_LEVEL, label))}
         caps = {int(match[1]) for label in labels if (match := re.search(r"上限(\d{1,3})$", label))}
+        # 面板还可能显示其他 MAX，只有明确的等级标签才算一专满级。
+        if not levels and len(caps) <= 1 and any(
+            _UNIQUE_MAX.fullmatch(label) and label.upper() != "MAX" for label in labels
+        ):
+            levels.add(next(iter(caps), unique_data.FIRST_LEVEL_CAP))
         if len(levels) == 1 and (not caps or next(iter(levels)) <= min(caps)):
             record.update(released=True, equipped=True, level=levels.pop())
             if len(caps) == 1:
@@ -453,25 +477,68 @@ def unique_equipment_slots(img, norm, uid=None, released=None):
     return slots
 
 
-def character_panel(img):
-    items = ocr.read_items(ocr.cut(img,(153,505,426,116)))
+def _confirm_panel(roi, fields):
+    # 仅在数字达到最大位数时复核旧框，避免窄框漏掉新增的首位或末位。
+    if len(fields) != 2:
+        return False
+    for (x, y, w, h), expected in fields:
+        patch = roi[max(0, y-2):y+h+2, max(0, x-2):x+w+2]
+        if clean(ocr.read_line(ocr._tall_enough(patch))) != expected:
+            return False
+    return True
+
+
+def character_panel(img, cache=None, stats=None):
+    roi = ocr.cut(img, (153,505,426,116))
+    # 只比较本轮完整识别过的两组标签和数值，角色名、战力和立绘不参与。
+    if cache is not None:
+        for shape, patches, values, fields in cache:
+            if shape == roi.shape and all(np.array_equal(roi[ys, xs], pixels)
+                                          for ys, xs, pixels in patches):
+                if stats is not None:
+                    stats["panel_read"] = "pixels"
+                return values.copy()
+        if cache:
+            shape, _, values, fields = cache[0]
+            if shape == roi.shape and _confirm_panel(roi, fields):
+                if stats is not None:
+                    stats["panel_read"] = "line"
+                return values.copy()
+    if stats is not None:
+        stats["panel_read"] = "full"
+    items = ocr.read_items(roi)
     panel = {}
-    for label, (x0,y,_,h), conf in items:
+    boxes = []
+    fields = []
+    for label, box, conf in items:
+        x0, y, _, h = box
         if conf < .55:
             continue
         label = clean(label)
         if match := re.fullmatch(r"品级(\d{1,2})",label):
             panel["rank"] = int(match[1])
-        elif label == "品级":
-            nearby = [int(text) for text,(x,top,_,height),score in items
-                      if score>=.55 and x>x0+15 and re.fullmatch(r"[0-9]{1,2}",text)
-                      and abs((top+height/2)-(y+h/2))<10]
-            if len(nearby)==1:
-                panel["rank"] = nearby[0]
-        elif label == "等级":
-            nearby = [int(text) for text,(x,top,_,height),score in items
-                      if score>=.55 and x>130 and re.fullmatch(r"[0-9]{1,3}",text)
-                      and abs((top+height/2)-(y+h/2))<10]
-            if len(nearby)==1 and nearby[0]>0:
-                panel["level"] = nearby[0]
+            boxes.append(box)
+            fields.append((box, label))
+        elif label in ("品级", "等级"):
+            rank = label == "品级"
+            nearby = [(int(text), rect) for text, rect, score in items
+                      if score >= .55 and rect[0] > (x0+15 if rank else 130)
+                      and re.fullmatch(r"[0-9]{1,2}" if rank else r"[0-9]{1,3}", text)
+                      and abs((rect[1]+rect[3]/2)-(y+h/2)) < 10]
+            if len(nearby) == 1 and (rank or nearby[0][0] > 0):
+                panel["rank" if rank else "level"] = nearby[0][0]
+                boxes.extend((box, nearby[0][1]))
+                fields.append((nearby[0][1], str(nearby[0][0])))
+    if cache is not None and len(panel) == 2:
+        patches = []
+        for x, y, w, h in boxes:
+            if w <= 0 or h <= 0 or x < 0 or y < 0 or x+w > roi.shape[1] or y+h > roi.shape[0]:
+                return panel
+            # 数字左右多留一位，避免 37 和 374 等前缀相同的数值误命中。
+            ys, xs = slice(max(0, y-2), y+h+2), slice(max(0, x-h), x+w+h)
+            patches.append((ys, xs, roi[ys, xs].copy()))
+        if not (10 <= panel["rank"] <= 99 and 100 <= panel["level"] <= 999):
+            fields = []
+        cache.insert(0, (roi.shape, patches, panel.copy(), fields))
+        del cache[8:]
     return panel
