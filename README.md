@@ -1,6 +1,6 @@
-# 龙娘 PCR · 阿吉魔改版
+# 龙娘 PCR · 阿吉魔改版｜公主连结国服黎明界迷宫挂机工具
 
-初次使用《公主连结》国服黎明界迷宫挂机工具，**推荐先看 [原版龙娘 PCR](https://github.com/bwxnQAQ/longniang-pcr)**，也可以了解 [新龙娘 PCR](https://github.com/bwxnQAQ/xinlongniang-pcr)。如果日常挂机需求已经满足，就不用特意换版本。
+第一次用黎明界迷宫自动挂机脚本，**推荐先看 [原版龙娘 PCR](https://github.com/bwxnQAQ/longniang-pcr)**，也可以了解 [新龙娘 PCR](https://github.com/bwxnQAQ/xinlongniang-pcr)。如果日常挂机需求已经满足，就不用特意换版本。
 
 阿吉版是我基于原版做的个人分支，主要用来刷 **黎明界迷宫难度 5** 的高分。想根据账号练度和本局首领动态选人、用 MZQ 试打阵容，或连续多局冲目标分，可以试试这个版本。
 
